@@ -44,7 +44,7 @@ class FirestoreStore:
 
 class IObjectStore(Protocol):
     def put(self, name: str, data: bytes) -> None: ...
-    def get(self, name: str) -> bytes: ...
+    def get(self, name: str) -> bytes: ...  # 無ければ FileNotFoundError
     def delete(self, name: str) -> None: ...
 
 
@@ -57,7 +57,11 @@ class CloudStorageStore:
         self._bucket.blob(name).upload_from_string(data, if_generation_match=0, timeout=60)
 
     def get(self, name: str) -> bytes:
-        return self._bucket.blob(name).download_as_bytes(timeout=60)
+        from google.api_core.exceptions import NotFound
+        try:
+            return self._bucket.blob(name).download_as_bytes(timeout=60)
+        except NotFound as error:
+            raise FileNotFoundError(name) from error
 
     def delete(self, name: str) -> None:
         from google.api_core.exceptions import NotFound

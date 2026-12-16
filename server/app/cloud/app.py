@@ -26,7 +26,7 @@ from ..web_static import html_response
 from ..ws import ConnectionManager
 from .archive import MAX_ZIP_BYTES, unpack
 from .auth import COOKIE, check_origin, issue, session
-from .service import Settings, TournamentService, execute
+from .service import Settings, TournamentService, execute, object_name
 from .snapshot import load_room
 from .store import CloudStorageStore, Document, FirestoreStore, IObjectStore, IStateStore
 
@@ -83,10 +83,11 @@ def create_app(settings: Settings, states: IStateStore, objects: IObjectStore) -
             for player_id, player_socket in list(manager.players.items()):
                 if player_socket is socket:
                     manager.players.pop(player_id, None)
-        for event_id in list(asset_cache):
-            if value and service.active(value) and value["id"] == event_id:
-                continue
-            asset_cache.pop(event_id).cleanup()
+        # 現在の大会の現在のセット以外は消す（差し替え前のセットも含む）。
+        current_name = object_name(value) if value and service.active(value) else None
+        for name in list(asset_cache):
+            if name != current_name:
+                asset_cache.pop(name).cleanup()
 
     async def monitor() -> None:
         next_heartbeat = 0.0
@@ -190,18 +191,34 @@ def create_app(settings: Settings, states: IStateStore, objects: IObjectStore) -
         value = await host(request)
         return {"active": True, "id": value["id"], "expires_at": value["expires_at"]}
 
-    @app.post("/api/tournament", dependencies=[Depends(setup)])
-    async def start(request: Request, response: Response, hours: float = 24) -> dict[str, object]:
+    async def receive_zip(request: Request) -> bytes:
         data = bytearray()
         async for chunk in request.stream():
             if len(data) + len(chunk) > MAX_ZIP_BYTES:
                 raise HTTPException(413, "ZIP は24 MiB以下にしてください。")
             data.extend(chunk)
+        return bytes(data)
+
+    @app.post("/api/tournament", dependencies=[Depends(setup)])
+    async def start(request: Request, response: Response, hours: float = 24) -> dict[str, object]:
+        data = await receive_zip(request)
         async with lock:
-            value = await asyncio.to_thread(service.start, bytes(data), hours)
+            value = await asyncio.to_thread(service.start, data, hours)
             await close_ended(value)
         set_cookie(response, value)
         return {"id": value["id"], "expires_at": value["expires_at"]}
+
+    @app.post("/api/tournament/questions")
+    async def replace_questions(request: Request) -> dict[str, int]:
+        value = await host(request)
+        data = await receive_zip(request)
+        # 24 MiB の検証・保存はロックの外で行い、出題中の操作を止めない。
+        prepared = await asyncio.to_thread(service.prepare_replacement, value["id"], data)
+        async with lock:
+            # 確定しなかった場合の新オブジェクトの削除は service 側で行う。
+            committed = await asyncio.to_thread(service.replace_questions, value["id"], prepared)
+            await publish(committed)
+        return {"question_count": len(prepared.questions)}
 
     @app.post("/api/tournament/end")
     async def end(request: Request, response: Response) -> dict[str, bool]:
@@ -236,19 +253,27 @@ def create_app(settings: Settings, states: IStateStore, objects: IObjectStore) -
         allowed = {p for q in items for p in (q.wav, q.lab) if p}
         if path not in allowed:
             raise HTTPException(404, "ファイルがありません。")
+        # キャッシュと取得先は、最初に読んだドキュメントのセット名で固定する。
+        name = object_name(value)
         async with lock:
-            if event_id not in asset_cache:
+            if name not in asset_cache:
                 directory = tempfile.TemporaryDirectory(prefix="quiz-assets-")
                 try:
-                    data = await asyncio.to_thread(objects.get, f"{event_id}/questions.zip")
+                    data = await asyncio.to_thread(objects.get, name)
                     await asyncio.to_thread(unpack, data, Path(directory.name))
-                    asset_cache[event_id] = directory
+                    asset_cache[name] = directory
+                except FileNotFoundError:
+                    # 差し替え直後に旧ドキュメントを見たリクエスト。
+                    directory.cleanup()
+                    raise HTTPException(404, "ファイルがありません。")
                 except Exception:
                     directory.cleanup()
                     raise
-            # 展開中に終了した場合も拒否する。
-            service.require(await asyncio.to_thread(service.read), event_id)
-            return FileResponse(Path(asset_cache[event_id].name) / path,
+            # 展開中に終了・差し替えがあった場合も拒否する（旧セットの内容を返さない）。
+            latest = service.require(await asyncio.to_thread(service.read), event_id)
+            if object_name(latest) != name:
+                raise HTTPException(404, "ファイルがありません。")
+            return FileResponse(Path(asset_cache[name].name) / path,
                                 media_type=mimetypes.guess_type(path)[0])
 
     ai_router = APIRouter(dependencies=[Depends(host)])
