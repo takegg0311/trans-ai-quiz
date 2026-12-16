@@ -519,7 +519,7 @@ export function App({ cloud = false, onEnded = () => {} }: { cloud?: boolean; on
       </section>
 
       <aside className="host-side">
-        {cloud && <TournamentSettings onEnded={onEnded} />}
+        {cloud && <TournamentSettings onEnded={onEnded} phase={state?.phase} paused={state?.paused} />}
         <JoinPanel />
         <PlayerList players={state?.players ?? []} buzzedId={state?.buzzed?.player_id ?? null} />
 
