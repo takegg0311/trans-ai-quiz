@@ -153,6 +153,13 @@ def create_app(settings: Settings, states: IStateStore, objects: IObjectStore) -
         value = await asyncio.to_thread(service.read)
         return service.require(value, credential["event"])
 
+    async def load_questions(value: Document) -> list[Any]:
+        # 差し替え直後に旧ドキュメントを見たリクエストは、旧オブジェクトが消えていて NotFound になる。
+        try:
+            return await asyncio.to_thread(service.questions, value)
+        except FileNotFoundError:
+            raise HTTPException(404, "問題データが見つかりません。") from None
+
     async def setup(request: Request) -> None:
         credential = session(request, settings, service.clock())
         if credential["event"] != "setup":
@@ -232,14 +239,14 @@ def create_app(settings: Settings, states: IStateStore, objects: IObjectStore) -
     @app.get("/api/room")
     async def room_info(request: Request) -> dict[str, object]:
         value = await host(request)
-        questions = await asyncio.to_thread(service.questions, value)
+        questions = await load_questions(value)
         return {"join_url": f"{settings.public_url.rstrip('/')}/player?event={value['id']}&key={value['join_key']}",
                 "question_count": len(questions), "expires_at": value["expires_at"]}
 
     @app.get("/api/questions")
     async def questions(request: Request) -> list[dict[str, object]]:
         value = await host(request)
-        items = await asyncio.to_thread(service.questions, value)
+        items = await load_questions(value)
         return [{"id": q.id, "text": q.text, "answers": q.answers,
                  "audio_url": q.audio_url(), "lab_url": q.lab_url(), "has_audio": q.has_audio,
                  "batch": q.batch, "seq": q.seq} for q in items]
@@ -249,7 +256,7 @@ def create_app(settings: Settings, states: IStateStore, objects: IObjectStore) -
         value = await host(request)
         event_id = value["id"]
         # 音声/LAB のみ配信。CSV・txt等の一括取得口は設けない。
-        items = await asyncio.to_thread(service.questions, value)
+        items = await load_questions(value)
         allowed = {p for q in items for p in (q.wav, q.lab) if p}
         if path not in allowed:
             raise HTTPException(404, "ファイルがありません。")

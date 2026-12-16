@@ -731,3 +731,17 @@ def test_change_gives_up_after_retries(environment: Any) -> None:
     with pytest.raises(RuntimeError):
         second.change(event["id"], lambda room, value: None)
     assert attempts[0] == 3
+
+
+def test_stale_document_with_deleted_object_returns_404(environment: Any) -> None:
+    """差し替え直後に旧セットを引いたリクエストは、500 ではなく 404 にする（Claude PR レビュー R1-1）。"""
+    settings, states, objects = environment
+    app = create_app(settings, states, objects)
+    client, headers = logged_in(app, settings)
+    with client:
+        client.post("/api/tournament", content=archive(), headers=headers).raise_for_status()
+        # 旧オブジェクトが消え、キャッシュにも無い状態を再現する。
+        objects.values.clear()
+        app.state.service._questions = {}
+        for path in ("/api/questions", "/api/room", "/quiz_data/csvonly/0-csvonly.wav"):
+            assert client.get(path).status_code == 404
