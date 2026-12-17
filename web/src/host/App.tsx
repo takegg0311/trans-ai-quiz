@@ -18,6 +18,7 @@ import { PlayerList } from './PlayerList';
 import { QuestionView } from './QuestionView';
 import { useQuestion } from './useQuestion';
 import { TournamentSettings } from './CloudGate';
+import { RoundCompleteDialog } from './RoundCompleteDialog';
 
 /** URL の ?token= から出題者用トークンを取る */
 function hostTokenFromUrl(): string {
@@ -27,6 +28,8 @@ function hostTokenFromUrl(): string {
 export function App({ cloud = false, onEnded = () => {} }: { cloud?: boolean; onEnded?: () => void }) {
   const [state, setState] = useState<RoomStateMessage | null>(null);
   const [error, setError] = useState<string | null>(null);
+  /** 一周完了モーダルから大会設定（差し替え欄）を開くための制御 */
+  const [settingsOpen, setSettingsOpen] = useState(false);
   /** 音声の再生位置。requestAnimationFrame で更新し、文字送りを駆動する */
   const [currentTime, setCurrentTime] = useState(0);
   /** 早押し・読み切りで確定した表示文字数。null なら再生位置に追従する */
@@ -519,7 +522,8 @@ export function App({ cloud = false, onEnded = () => {} }: { cloud?: boolean; on
       </section>
 
       <aside className="host-side">
-        {cloud && <TournamentSettings onEnded={onEnded} />}
+        {cloud && <TournamentSettings onEnded={onEnded} phase={state?.phase} paused={state?.paused}
+          open={settingsOpen} onOpenChange={setSettingsOpen} />}
         <JoinPanel />
         <PlayerList players={state?.players ?? []} buzzedId={state?.buzzed?.player_id ?? null} />
 
@@ -550,6 +554,15 @@ export function App({ cloud = false, onEnded = () => {} }: { cloud?: boolean; on
           }}>AI回答を再実行</button>}
         {error !== null && <p className="host-error">{error}</p>}
       </footer>
+
+      {state !== null && (
+        <RoundCompleteDialog
+          phase={state.phase} paused={state.paused ?? false}
+          remaining={state.remaining_questions} total={state.total_questions}
+          roundId={state.round_id} cloud={cloud} suppressed={settingsOpen}
+          onRestart={handleStart} onReplace={() => setSettingsOpen(true)}
+        />
+      )}
 
       {/* 残り問題数。出題者が把握できればよいので、投影の邪魔にならない大きさで隅に置く */}
       {state !== null && state.total_questions > 0 && (

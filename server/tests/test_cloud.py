@@ -46,9 +46,13 @@ class MemoryObjects:
         self.values = {}
 
     def put(self, key: Any, data: Any) -> Any:
+        if key in self.values:
+            raise FileExistsError(key)  # 本番の GCS（if_generation_match=0）と同じ
         self.values[key] = data
 
     def get(self, key: Any) -> Any:
+        if key not in self.values:
+            raise FileNotFoundError(key)
         return self.values[key]
 
     def delete(self, key: Any) -> Any:
@@ -497,3 +501,247 @@ def test_cloud_websocket_rejoin_rejects_after_connection_takeover(environment: A
                     })
                     accepted = _receive_until(new_tab, "buzz_accepted")
                     assert accepted["player_id"] == welcome["player_id"]
+
+
+# ---- 問題セットの差し替え（Issue #43） ----
+
+def archive_of(batch: Any, count: int, text: str, files: Any = None) -> Any:
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as output:
+        rows = "".join(f"{batch},{i},{text}{i},答え{i},\n" for i in range(count))
+        output.writestr("questions.csv", "batch,seq,text,answer,alt_answers\n" + rows)
+        for key, value in (files or {}).items():
+            output.writestr(key, value)
+    return buffer.getvalue()
+
+
+def logged_in(app: Any, settings: Any) -> Any:
+    headers = {"Origin": settings.public_url, "X-Quiz-Request": "1"}
+    client = TestClient(app, base_url=settings.public_url)
+    client.__enter__()
+    client.post("/api/session", json={"password": "password"}, headers=headers).raise_for_status()
+    return client, headers
+
+
+def ws_open(client: Any, settings: Any, query: str) -> Any:
+    return client.websocket_connect("wss://quiz.example/ws?" + query, headers={"origin": settings.public_url})
+
+
+def test_replace_keeps_tournament_and_players(environment: Any) -> None:
+    settings, states, objects = environment
+    app = create_app(settings, states, objects)
+    client, headers = logged_in(app, settings)
+    with client:
+        client.post("/api/tournament", content=archive(), headers=headers).raise_for_status()
+        join_url = client.get("/api/room").json()["join_url"]
+        before = states.read("current")
+        query = join_url.split("?", 1)[1]
+        with ws_open(client, settings, query) as player:
+            player.send_json({"type": "join", "name": "参加者"})
+            welcome = _receive_until(player, "welcome")
+            _receive_until(player, "room_state")
+        with ws_open(client, settings, "role=host") as host:
+            host.send_json({"type": "host_hello"})
+            _receive_until(host, "room_state")
+            response = client.post("/api/tournament/questions", content=archive_of("newset", 3, "新問題"), headers=headers)
+            assert response.status_code == 200
+            assert response.json() == {"question_count": 3}
+            state = _receive_until(host, "room_state")
+            while state["total_questions"] != 3:
+                state = _receive_until(host, "room_state")
+            assert state["phase"] == "idle"
+            assert state["remaining_questions"] == 3
+            assert state["round_id"] > before["room"]["round_id"]
+        assert client.get("/api/room").json()["join_url"] == join_url
+        assert client.get("/api/room").json()["question_count"] == 3
+        assert {q["batch"] for q in client.get("/api/questions").json()} == {"newset"}
+        # 同じトークンで同じ参加者として再接続できる。
+        with ws_open(client, settings, query) as player:
+            player.send_json({"type": "join", "name": "参加者", "token": welcome["token"]})
+            assert _receive_until(player, "welcome")["player_id"] == welcome["player_id"]
+            assert len(_receive_until(player, "room_state")["players"]) == 1
+        after = states.read("current")
+        assert after["join_key"] == before["join_key"] and after["expires_at"] == before["expires_at"]
+        # 旧オブジェクトは消え、新しい名前で残る。
+        assert set(objects.values) == {f"{after['id']}/questions-{after['quiz_set']}.zip"}
+
+
+def test_replace_twice_deletes_only_previous_set(environment: Any) -> None:
+    settings, states, objects = environment
+    service = TournamentService(settings, states, objects)
+    event = service.start(archive(), 24)
+    first = service.prepare_replacement(event["id"], archive_of("a", 2, "一"))
+    service.replace_questions(event["id"], first)
+    assert f"{event['id']}/questions.zip" not in objects.values
+    second = service.prepare_replacement(event["id"], archive_of("b", 2, "二"))
+    service.replace_questions(event["id"], second)
+    assert set(objects.values) == {second.name}
+
+
+def test_competing_replace_deletes_by_transaction_previous(environment: Any) -> None:
+    """外で先に読んだドキュメントではなく、確定時の previous を消す。"""
+    settings, states, objects = environment
+    service = TournamentService(settings, states, objects)
+    event = service.start(archive(), 24)
+    one = service.prepare_replacement(event["id"], archive_of("a", 2, "一"))
+    two = service.prepare_replacement(event["id"], archive_of("b", 2, "二"))
+    service.replace_questions(event["id"], one)
+    service.replace_questions(event["id"], two)
+    assert set(objects.values) == {two.name}
+    assert service.questions(service.read())[0].batch == "b"
+
+
+def test_replace_rejected_while_playing_or_paused(environment: Any) -> None:
+    settings, states, objects = environment
+    app = create_app(settings, states, objects)
+    client, headers = logged_in(app, settings)
+    with client:
+        client.post("/api/tournament", content=archive(), headers=headers).raise_for_status()
+        service = app.state.service
+        event_id = service.read()["id"]
+        service.change(event_id, lambda room, value: room.start_question())
+        names = set(objects.values)
+        before = states.read("current")
+        response = client.post("/api/tournament/questions", content=archive_of("n", 3, "新"), headers=headers)
+        assert response.status_code == 409
+        assert states.read("current") == before and set(objects.values) == names
+        service.change(event_id, lambda room, value: room.next_question() if False else None)
+        # paused でも拒否（idle へ戻してから paused を立てる）。
+        def reset(room: Any, value: Any) -> None:
+            room.phase, room.question, room.buzzed = "idle", None, None
+            value["paused"] = True
+        service.change(event_id, reset)
+        before = states.read("current")
+        assert client.post("/api/tournament/questions", content=archive_of("n", 3, "新"),
+                           headers=headers).status_code == 409
+        assert states.read("current") == before and set(objects.values) == names
+
+
+def test_replace_invalid_zip_and_auth(environment: Any) -> None:
+    settings, states, objects = environment
+    app = create_app(settings, states, objects)
+    client, headers = logged_in(app, settings)
+    with client:
+        client.post("/api/tournament", content=archive(), headers=headers).raise_for_status()
+        before, names = states.read("current"), set(objects.values)
+        assert client.post("/api/tournament/questions", content=b"not a zip", headers=headers).status_code == 422
+        assert states.read("current") == before and set(objects.values) == names
+        assert client.post("/api/tournament/questions", content=archive(),
+                           headers={"Origin": settings.public_url}).status_code == 403
+    with TestClient(app, base_url=settings.public_url) as anonymous:
+        assert anonymous.post("/api/tournament/questions", content=archive(), headers=headers).status_code == 401
+
+
+def test_replace_serves_new_assets_even_with_same_path(environment: Any) -> None:
+    settings, states, objects = environment
+    app = create_app(settings, states, objects)
+    client, headers = logged_in(app, settings)
+    path = "csvonly/0-csvonly.wav"
+    def lab(n: int, text: str) -> dict[str, str]:
+        return {f"csvonly/{n}-csvonly.lab": "0 10000000 a\n", f"csvonly/{n}-csvonly.txt": f"{text}{n}"}
+    old = archive_of("csvonly", 2, "旧", {path: b"RIFF" + b"0" * 32, "csvonly/1-csvonly.wav": b"RIFF" + b"1" * 32,
+                                          **lab(0, "旧"), **lab(1, "旧")})
+    new = archive_of("csvonly", 2, "新", {path: b"RIFF" + b"9" * 32, **lab(0, "新")})
+    with client:
+        client.post("/api/tournament", content=old, headers=headers).raise_for_status()
+        assert client.get("/quiz_data/" + path).content == b"RIFF" + b"0" * 32
+        client.post("/api/tournament/questions", content=new, headers=headers).raise_for_status()
+        assert client.get("/quiz_data/" + path).content == b"RIFF" + b"9" * 32
+        # 旧セットにしか無いパスは 404。
+        assert client.get("/quiz_data/csvonly/1-csvonly.wav").status_code == 404
+
+
+def test_legacy_document_without_quiz_set_and_end(environment: Any) -> None:
+    settings, states, objects = environment
+    service = TournamentService(settings, states, objects)
+    event = service.start(archive(), 24)
+    assert "quiz_set" not in event
+    service.change(event["id"], lambda room, value: room.start_question())
+    ended = service.end(event["id"])
+    assert ended["status"] == "ended" and objects.values == {}
+    # 差し替え後の終了では現在のセットが消える。
+    again = service.start(archive(), 24)
+    prepared = service.prepare_replacement(again["id"], archive_of("x", 2, "x"))
+    service.replace_questions(again["id"], prepared)
+    service.end(again["id"])
+    assert objects.values == {}
+
+
+def test_other_instance_follows_replacement(environment: Any) -> None:
+    settings, states, objects = environment
+    app_a = create_app(settings, states, objects)
+    app_b = create_app(settings, states, objects)
+    client_a, headers = logged_in(app_a, settings)
+    client_b = TestClient(app_b, base_url=settings.public_url)
+    client_b.__enter__()
+    with client_a, client_b:
+        client_a.post("/api/tournament", content=archive(), headers=headers).raise_for_status()
+        # B にも同じ大会の Cookie を持たせる。
+        client_b.cookies.update(client_a.cookies)
+        with ws_open(client_b, settings, "role=host") as host:
+            host.send_json({"type": "host_hello"})
+            _receive_until(host, "room_state")
+            client_a.post("/api/tournament/questions", content=archive_of("fresh", 3, "新鮮"),
+                          headers=headers).raise_for_status()
+            host.send_json({"type": "start_question"})
+            state = _receive_until(host, "room_state")
+            while state["phase"] != "reading":
+                state = _receive_until(host, "room_state")
+            assert state["total_questions"] == 3
+            assert state["question"]["text"].startswith("新鮮")
+
+
+def test_change_converges_after_stale_read(environment: Any) -> None:
+    settings, states, objects = environment
+    first = TournamentService(settings, states, objects)
+    second = TournamentService(settings, states, objects)
+    event = first.start(archive(), 24)
+    second.change(event["id"], lambda room, value: None)  # second のキャッシュに旧セットを載せる
+    stale = second.read()
+    first.replace_questions(event["id"], first.prepare_replacement(event["id"], archive_of("n", 3, "新")))
+    calls = [0]
+    real = second.read
+
+    def read() -> Any:
+        calls[0] += 1
+        # 1 回目だけ旧ドキュメント（差し替え前）を返す。
+        return stale if calls[0] == 1 else real()
+    second.read = read  # type: ignore[method-assign]
+    _, text = second.change(event["id"], lambda room, value: room.start_question().text)
+    assert calls[0] >= 2
+    assert text.startswith("新")
+
+
+def test_change_gives_up_after_retries(environment: Any) -> None:
+    settings, states, objects = environment
+    first = TournamentService(settings, states, objects)
+    second = TournamentService(settings, states, objects)
+    event = first.start(archive(), 24)
+    first.replace_questions(event["id"], first.prepare_replacement(event["id"], archive_of("n", 3, "新")))
+    attempts = [0]
+    real_questions = second.questions
+
+    def questions(value: Any) -> Any:
+        # 読み込んだ直後にキャッシュが別セットで上書きされる状況を再現する。
+        attempts[0] += 1
+        result = real_questions(value)
+        second._questions = {}
+        return result
+    second.questions = questions  # type: ignore[method-assign]
+    with pytest.raises(RuntimeError):
+        second.change(event["id"], lambda room, value: None)
+    assert attempts[0] == 3
+
+
+def test_stale_document_with_deleted_object_returns_404(environment: Any) -> None:
+    """差し替え直後に旧セットを引いたリクエストは、500 ではなく 404 にする（Claude PR レビュー R1-1）。"""
+    settings, states, objects = environment
+    app = create_app(settings, states, objects)
+    client, headers = logged_in(app, settings)
+    with client:
+        client.post("/api/tournament", content=archive(), headers=headers).raise_for_status()
+        # 旧オブジェクトが消え、キャッシュにも無い状態を再現する。
+        objects.values.clear()
+        app.state.service._questions = {}
+        for path in ("/api/questions", "/api/room", "/quiz_data/csvonly/0-csvonly.wav"):
+            assert client.get(path).status_code == 404

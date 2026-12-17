@@ -90,12 +90,39 @@ export function CloudGate() {
   );
 }
 
-export function TournamentSettings({ onEnded }: { onEnded: () => void }) {
-  const [open, setOpen] = useState(false);
+const MAX_ZIP_BYTES = 24 * 1024 * 1024;
+
+type SettingsProps = {
+  onEnded: () => void;
+  /** 差し替えは、問題を出していない（idle / result / timeUp）かつ paused でないときだけ受け付ける。 */
+  phase?: string;
+  paused?: boolean;
+  /** 一周完了モーダルから開くための制御。省略時は内部の状態で開閉する。 */
+  open?: boolean;
+  onOpenChange?: (open: boolean) => void;
+};
+
+export function replaceBlockedReason(phase: string | undefined, paused: boolean | undefined): string | null {
+  if (paused) return '復元後は「再開」してから差し替えてください。';
+  if (phase !== undefined && phase !== 'idle' && phase !== 'result' && phase !== 'timeUp') {
+    return '現在の問題を終了してから差し替えてください。';
+  }
+  return null;
+}
+
+export function TournamentSettings({ onEnded, phase, paused, open: openProp, onOpenChange }: SettingsProps) {
+  const [innerOpen, setInnerOpen] = useState(false);
+  const open = openProp ?? innerOpen;
+  const setOpen = (value: boolean) => { setInnerOpen(value); onOpenChange?.(value); };
   const [expires, setExpires] = useState<number | null>(null);
   const [confirm, setConfirm] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const [file, setFile] = useState<File | null>(null);
+  const [replacing, setReplacing] = useState(false);
+  const [replaceError, setReplaceError] = useState('');
+  const [replaced, setReplaced] = useState<number | null>(null);
+  const blocked = replaceBlockedReason(phase, paused);
   useEffect(() => {
     void fetch('/api/session').then(requireOk).then(response => response.json())
       .then((value: { expires_at: number }) => setExpires(value.expires_at))
@@ -111,11 +138,43 @@ export function TournamentSettings({ onEnded }: { onEnded: () => void }) {
       setBusy(false);
     }
   };
+  const replace = async () => {
+    setReplaceError('');
+    setReplaced(null);
+    if (file === null) { setReplaceError('問題ZIPを選択してください。'); return; }
+    if (file.size > MAX_ZIP_BYTES) { setReplaceError('ZIPは24 MiB以下にしてください。'); return; }
+    setReplacing(true);
+    try {
+      const response = await requireOk(await cloudRequest('/api/tournament/questions', {
+        method: 'POST', headers: { 'Content-Type': 'application/zip' }, body: file,
+      }));
+      const { question_count } = await response.json() as { question_count: number };
+      setReplaced(question_count);
+      setFile(null);
+    } catch (reason) {
+      setReplaceError(reason instanceof Error ? reason.message : '差し替えできませんでした。');
+    } finally {
+      setReplacing(false);
+    }
+  };
   return <>
     <button className="control" onClick={() => setOpen(true)}>大会設定</button>
     {open && <div className="cloud-overlay"><section role="dialog" aria-modal="true" aria-labelledby="settings-title" className="cloud-dialog">
       <h2 id="settings-title">大会設定</h2>
       <p>終了日時：{expires === null ? '確認中…' : new Date(expires * 1000).toLocaleString()}</p>
+      <fieldset disabled={replacing}>
+        <legend>問題データの差し替え</legend>
+        <p>参加者・参加URL・開催期限は変わりません。出題の進行は初期化されます。</p>
+        <label>問題データ（ZIP、24 MiB以下）
+          <input type="file" accept=".zip,application/zip"
+            onChange={event => { setFile(event.target.files?.[0] ?? null); setReplaced(null); }} />
+        </label>
+        {blocked && <p>{blocked}</p>}
+        <button className="control primary" disabled={blocked !== null || replacing || file === null}
+          onClick={() => void replace()}>{replacing ? '差し替え中…' : '問題を差し替える'}</button>
+        {replaceError && <p role="alert" className="host-error">{replaceError}</p>}
+        {replaced !== null && <p role="status">問題を差し替えました（{replaced}問）。</p>}
+      </fieldset>
       <p>終了すると、すべての参加者の接続が無効になります。</p>
       {error && <p role="alert">{error}</p>}
       {confirm ? <button disabled={busy} className="control wrong" onClick={() => void end()}>{busy ? '終了中…' : '大会を終了する（確定）'}</button>

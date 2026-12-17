@@ -23,6 +23,7 @@ T = TypeVar("T")
 LEASE_SECONDS = 15
 MAX_PLAYERS = 20
 MAX_STATE_BYTES = 800_000
+MAX_SET_RETRIES = 3
 
 
 @dataclass(frozen=True)
@@ -47,6 +48,25 @@ class Settings:
             raise ValueError("公開URLにはオリジンだけを指定してください。")
 
 
+class SetNotLoaded(Exception):
+    """トランザクション内で、読んだドキュメントの問題セットがキャッシュに無いことを知らせる。"""
+
+
+@dataclass(frozen=True)
+class PreparedSet:
+    set_id: str
+    name: str
+    questions: list[Question]
+
+
+def object_name(value: Document) -> str:
+    """大会ドキュメントが指す問題ZIPのオブジェクト名。quiz_set が無ければ従来の名前。"""
+    set_id = value.get("quiz_set")
+    if set_id:
+        return f"{value['id']}/questions-{set_id}.zip"
+    return f"{value['id']}/questions.zip"
+
+
 class TournamentService:
     def __init__(self, settings: Settings, states: IStateStore, objects: IObjectStore,
                  clock: Callable[[], float] = time.time) -> None:
@@ -69,10 +89,13 @@ class TournamentService:
         return value
 
     def questions(self, value: Document) -> list[Question]:
-        event_id = value["id"]
-        if event_id not in self._questions:
-            self._questions = {event_id: validate(self.objects.get(f"{event_id}/questions.zip"))}
-        return self._questions[event_id]
+        # キャッシュはセット（ZIPのオブジェクト名）単位。差し替え後の旧セットを返さない。
+        name = object_name(value)
+        loaded = self._questions.get(name)
+        if loaded is None:
+            loaded = validate(self.objects.get(name))
+            self._questions = {name: loaded}
+        return loaded
 
     def start(self, data: bytes, hours: float) -> Document:
         import math
@@ -101,32 +124,89 @@ class TournamentService:
             if not committed or committed.get("id") != event_id:
                 self.objects.delete(name)
             raise
-        self._questions = {event_id: questions}
+        self._questions = {name: questions}
         return result
+
+    def prepare_replacement(self, event_id: str, data: bytes) -> PreparedSet:
+        """ZIPの検証と別名での保存。ロックの外で行う（受付条件は replace_questions の中で判定する）。"""
+        questions = validate(data)
+        set_id = secrets.token_urlsafe(12)
+        # GCS は同名に上書きできない（if_generation_match=0）。上書き案は途中失敗で旧セットも失うので採らない。
+        name = object_name({"id": event_id, "quiz_set": set_id})
+        self.objects.put(name, data)
+        return PreparedSet(set_id, name, questions)
+
+    def replace_questions(self, event_id: str, prepared: PreparedSet) -> Document:
+        """大会（参加者・URL・期限）を保ったまま、問題セットを切り替える。"""
+        def apply(current: Document | None) -> tuple[Document, tuple[Document, str]]:
+            value = copy.deepcopy(self.require(current, event_id))
+            # 他の変更系と同じく先に lease を更新・引き継ぎしてから受付条件を判定する。
+            self._take_over(value)
+            if value["paused"] or value["room"]["phase"] not in ("idle", "result", "timeUp"):
+                raise HTTPException(409, "現在の問題を終了してから差し替えてください。")
+            # 削除対象は競合時に正しくなるよう、この中で見た previous から決める。
+            previous = object_name(value)
+            old = value["room"]
+            room = dump_room(Room(prepared.questions))
+            room["players"] = [{**player, "locked_out": False} for player in old["players"]]
+            room["next_player_number"] = old["next_player_number"]
+            # フロントのラウンド単位の状態（AI 判定・一周完了モーダルの閉じた記憶）を捨てさせる。
+            room["round_id"] = old["round_id"] + 1
+            value["room"] = room
+            value["quiz_set"] = prepared.set_id
+            value["ai_context"] = ""
+            value["version"] += 1
+            return value, (value, previous)
+        try:
+            result, previous = self.states.update("current", apply)
+        except Exception:
+            # 応答喪失時に確定していたら消さない。自分が保存した名前だけを消す。
+            committed = self.read()
+            if not committed or committed.get("quiz_set") != prepared.set_id:
+                self._discard(prepared.name)
+            raise
+        self._questions = {prepared.name: prepared.questions}
+        if previous != prepared.name:
+            self._discard(previous)
+        return result
+
+    def _discard(self, name: str) -> None:
+        try:
+            self.objects.delete(name)
+        except Exception:
+            import logging
+            logging.getLogger(__name__).warning("問題データの削除を再試行してください。")
 
     def change(self, event_id: str, operation: Callable[[Room, Document], T],
                *, take_over: bool = False) -> tuple[Document, T]:
-        # 認可・期限は必ず下のトランザクションで検証する。問題セットだけは不変。
-        questions = self._questions.get(event_id)
-        if questions is None:
-            initial = self.require(self.read(), event_id)
-            questions = self.questions(initial)
+        # 認可・期限は必ず下のトランザクションで検証する。問題セットは差し替えられうるので、
+        # GCS の取得は外で行い、apply の中ではキャッシュにあるかだけ確かめる（再実行されるため）。
+        for _ in range(MAX_SET_RETRIES):
+            self.questions(self.require(self.read(), event_id))
 
-        def apply(current: Document | None) -> tuple[Document, tuple[Document, T]]:
-            value = copy.deepcopy(self.require(current, event_id))
-            self._take_over(value, force=take_over)
-            room = load_room(value["room"], questions)
-            result = operation(room, value)
-            if isinstance(result, BuzzResult) and not result.accepted:
-                # 押し負けは状態を変えない。20人競合時の不要な保存・配信を避ける。
-                return current, (current, result)
-            value["room"] = dump_room(room)
-            value["version"] += 1
-            if len(json.dumps(value, ensure_ascii=False).encode()) > MAX_STATE_BYTES:
-                raise HTTPException(413, "大会状態の保存容量を超えました。")
-            return value, (value, result)
+            def apply(current: Document | None) -> tuple[Document, tuple[Document, T]]:
+                value = copy.deepcopy(self.require(current, event_id))
+                loaded = self._questions.get(object_name(value))
+                if loaded is None:
+                    raise SetNotLoaded
+                self._take_over(value, force=take_over)
+                room = load_room(value["room"], loaded)
+                result = operation(room, value)
+                if isinstance(result, BuzzResult) and not result.accepted:
+                    # 押し負けは状態を変えない。20人競合時の不要な保存・配信を避ける。
+                    return current, (current, result)
+                value["room"] = dump_room(room)
+                value["version"] += 1
+                if len(json.dumps(value, ensure_ascii=False).encode()) > MAX_STATE_BYTES:
+                    raise HTTPException(413, "大会状態の保存容量を超えました。")
+                return value, (value, result)
 
-        return self.states.update("current", apply)
+            try:
+                return self.states.update("current", apply)
+            except SetNotLoaded:
+                continue
+        # HTTPException 以外にして、WebSocket 側の既存の except Exception に拾わせる。
+        raise RuntimeError("問題セットの切り替えに追従できませんでした。")
 
     def _take_over(self, value: Document, *, force: bool = False) -> None:
         now = self.clock()
@@ -175,7 +255,7 @@ class TournamentService:
         value, _ = self.change(event_id, stop)
         # バケットのライフサイクルでも未確定データ・削除失敗を回収する。
         try:
-            self.objects.delete(f"{event_id}/questions.zip")
+            self.objects.delete(object_name(value))
         except Exception:
             import logging
             logging.getLogger(__name__).warning("終了済み問題データの削除を再試行してください。")
