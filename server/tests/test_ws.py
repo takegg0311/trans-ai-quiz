@@ -503,8 +503,9 @@ class TestAiPlayer:
                 where=lambda m: m["phase"] == "buzzed" and m["ai_answer"] is not None,
             )
 
-            # AI の回答は buzzed から出る
+            # AI の回答は buzzed から総合回答だけ出る（各モデルの回答は check から）
             assert state["ai_answer"]["answer"] == "富士山"
+            assert state["ai_answer"]["models"] == []
             # 正解はまだ出ない
             assert state["question"]["answers"] is None
 
@@ -543,9 +544,9 @@ class TestAiPlayer:
                     ],
                 }
             )
-            state = receive_until(
-                host, "room_state", where=lambda m: m["ai_answer"] is not None
-            )
+            receive_until(host, "room_state", where=lambda m: m["ai_answer"] is not None)
+            host.send_json({"type": "check", "round_id": round_id})
+            state = receive_until(host, "room_state", where=lambda m: m["phase"] == "check")
 
             ai_answer = state["ai_answer"]
             assert ai_answer["read_text"] == "日本で一番高い山は"
@@ -568,9 +569,9 @@ class TestAiPlayer:
                     "models": [{"label": "Claude", "answer": "富士山", "elapsed_ms": 900}],
                 }
             )
-            state = receive_until(
-                host, "room_state", where=lambda m: m["ai_answer"] is not None
-            )
+            receive_until(host, "room_state", where=lambda m: m["ai_answer"] is not None)
+            host.send_json({"type": "check", "round_id": round_id})
+            state = receive_until(host, "room_state", where=lambda m: m["phase"] == "check")
 
             ai_answer = state["ai_answer"]
             assert ai_answer["answer"] == "富士山"
@@ -625,3 +626,99 @@ class TestAiPlayer:
             rejected = receive_until(host, "buzz_rejected")
 
             assert rejected["reason"] == "too_late"
+
+
+class TestJudged:
+    """判定の受理を、出題者接続にだけ room_state より先に知らせる。"""
+
+    def _setup(self, client: TestClient, stack: Any) -> tuple[WebSocket, WebSocket, int, str]:
+        host = stack.enter_context(client.websocket_connect("/ws"))
+        host.send_json({"type": "host_hello", "host_token": HOST_TOKEN})
+        receive_until(host, "welcome")
+        player = stack.enter_context(client.websocket_connect("/ws"))
+        player.send_json({"type": "join", "name": "たけ"})
+        welcome = receive_until(player, "welcome")
+        host.send_json({"type": "start_question"})
+        state = receive_until(host, "room_state", where=lambda m: m["phase"] == "reading")
+        round_id = state["round_id"]
+        player.send_json({"type": "buzz", "round_id": round_id})
+        receive_until(host, "buzz_accepted")
+        receive_until(host, "room_state", where=lambda m: m["phase"] == "buzzed")
+        return host, player, round_id, welcome["player_id"]
+
+    def test_buzzed_から正解で_judged_が先に届く(self, client: TestClient) -> None:
+        from contextlib import ExitStack
+
+        with ExitStack() as stack:
+            host, player, round_id, player_id = self._setup(client, stack)
+            host.send_json({"type": "judge", "round_id": round_id, "correct": True})
+
+            seen = []
+            while True:
+                message = json.loads(host.receive_text())
+                seen.append(message["type"])
+                if message["type"] == "room_state" and message["phase"] == "result":
+                    break
+            assert "judged" in seen and seen.index("judged") < len(seen) - 1
+            # 回答者には judged を送らない
+            host.send_json({"type": "next"})
+            for _ in range(10):
+                message = json.loads(player.receive_text())
+                assert message["type"] != "judged"
+                if message["type"] == "room_state" and message["phase"] == "idle":
+                    break
+
+    def test_不正解の継続でも_judged(self, client: TestClient) -> None:
+        from contextlib import ExitStack
+
+        with ExitStack() as stack:
+            host, _player, round_id, player_id = self._setup(client, stack)
+            host.send_json({"type": "judge", "round_id": round_id, "correct": False})
+            judged = receive_until(host, "judged")
+            assert judged == {
+                "type": "judged", "round_id": round_id, "player_id": player_id, "correct": False
+            }
+            state = receive_until(host, "room_state")
+            assert state["phase"] == "reading"
+
+    def test_押した人が居ない_timeup_では_judged_を送らない(self, client: TestClient) -> None:
+        with client.websocket_connect("/ws") as host:
+            host.send_json({"type": "host_hello", "host_token": HOST_TOKEN})
+            receive_until(host, "welcome")
+            host.send_json({"type": "start_question"})
+            state = receive_until(host, "room_state", where=lambda m: m["phase"] == "reading")
+            rid = state["round_id"]
+            host.send_json({"type": "reading_ended", "round_id": rid})
+            host.send_json({"type": "time_up", "round_id": rid})
+            receive_until(host, "room_state", where=lambda m: m["phase"] == "timeUp")
+            host.send_json({"type": "judge", "round_id": rid, "correct": False})
+            for _ in range(10):
+                message = json.loads(host.receive_text())
+                assert message["type"] != "judged"
+                if message["type"] == "room_state" and message["phase"] == "result":
+                    break
+
+    def test_拒否された_judge_では_judged_を送らない(self, client: TestClient) -> None:
+        from contextlib import ExitStack
+
+        with ExitStack() as stack:
+            host, _player, round_id, _ = self._setup(client, stack)
+            host.send_json({"type": "judge", "round_id": round_id + 9, "correct": True})
+            host.send_json({"type": "release", "round_id": round_id})
+            for _ in range(10):
+                message = json.loads(host.receive_text())
+                assert message["type"] != "judged"
+                if message["type"] == "room_state" and message["phase"] == "reading":
+                    break
+
+    def test_人間が押した後の_ai_buzz_は拒否される(self, client: TestClient) -> None:
+        from contextlib import ExitStack
+
+        with ExitStack() as stack:
+            host, _player, round_id, _ = self._setup(client, stack)
+            host.send_json({"type": "ai_join", "name": "AI"})
+            host.send_json({"type": "judge", "round_id": round_id, "correct": False})
+            receive_until(host, "room_state", where=lambda m: m["phase"] == "reading")
+            host.send_json({"type": "ai_buzz", "round_id": round_id})
+            rejected = receive_until(host, "buzz_rejected")
+            assert rejected["reason"] == "locked_out"

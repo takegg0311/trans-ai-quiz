@@ -4,12 +4,21 @@
                                 │ buzz                  │ buzz                   │
                                 ▼    ┌──────────────────┘                        │
                              buzzed ─┤                                           │
-                                │    └─release（押し間違いの取り消し）─▶ reading │
-                              check                                              │
+                                │    ├─release（押し間違いの取り消し）─┐         │
+                                │    └─judge(不正解)（続ける）────────┤         │
+                                │                       reading / readingEnded ◀┘
+                                │                  （reading_done で戻り先が決まる）
+                              check
+                                │ judge(正解) は buzzed からも受け付ける（→ result）
                                 ▼                                                ▼
                              check ──judge──▶ result ◀───────── judge ───────────┘
                                                  │
                                                next ──▶ idle
+
+buzzed からの judge が不正解なら、押した人を locked_out にして問題を続ける。
+投影に正解を出さずに判定する（司会者のスマホで正解を見る）ための経路で、
+check を経た不正解は従来どおり result で終わる（正解を投影した後で続けると
+答えが全員に見えるため）。
 
 早押しを受け付けるのは reading と readingEnded。音声を読み切っても
 締め切らないのは、読み切ってから数秒は押させるのが通例のため。
@@ -51,18 +60,16 @@ MAX_NAME_LENGTH = 12
 # それ以外では出題者フロントにも正解を送らない。
 ANSWER_VISIBLE_PHASES: frozenset[str] = frozenset({"check", "timeUp", "result"})
 
-# AI の回答を投影に出してよい phase。正解より早く、押した直後から出す。
+# AI の回答の露出は 2 段にしている。
 #
-# 正解と違って早く出しても不利益が無い。AI の回答は「AI が何と答えたか」で
-# あって正解ではなく、しかも AI が押した時点でそのラウンドの解答権は
-# 確定している（judge のとおりダブルチャンスは無い）。他の参加者が
-# それを読んで得をする余地が無いため、チェック前に見せてよい。
+# 1. AI が押した buzzed の間は、総合回答（answer）だけを投影に出す。
+#    「AI が何と答えたか」を見ながら進行できる。
+# 2. 各モデルの回答と予測した問題文を含む全体は、正解を出す phase
+#    （ANSWER_VISIBLE_PHASES）で出す。
 #
-# 早く出すことで、出題者と参加者が「AI が何と答えたか」を見ながら
-# 正解チェックへ進める。
-AI_ANSWER_VISIBLE_PHASES: frozenset[str] = frozenset(
-    {"buzzed", "check", "timeUp", "result"}
-)
+# 全体を buzzed から出さないのは、不正解でも問題を続けられるため。AI が不正解の
+# あと、各モデルの回答を手がかりに他の参加者が押せてしまう。
+# 司会者のスマホには、押した時点から全体を送る（投影には映らない）。
 
 
 @dataclass
@@ -111,6 +118,15 @@ class Room:
     # AI の合議結果。出題者フロントが ai_answer で送ってくる。
     # 受け取っても phase は変えない（判定は出題者が judge を押したとき）。
     ai_answer: AiAnswerView | None = None
+    # 問題音声を読み切ったか。release / 不正解からの継続で、reading と
+    # readingEnded のどちらへ戻すかを決める（読み切った音声を再生し直さない）。
+    reading_done: bool = False
+    # このラウンドで AI が押し、判定の対象になったか。継続後に届く合議結果を
+    # 受け取る条件になる。AI の回答権を release したときだけ下ろす。
+    ai_buzzed: bool = False
+    # このラウンドで buzz が一度でも受理されたか。立っていれば AI の buzz を
+    # 拒否する（投影の再読み込みで AI が押し直すのを、サーバ側で止める）。
+    buzzed_once: bool = False
 
     players: dict[str, Player] = field(default_factory=dict)
     # token -> player_id。再接続の名寄せに使う
@@ -190,8 +206,10 @@ class Room:
         合議が固まった瞬間に判定すると、投影を見ている全員に
         「正解はこれです。AI の回答はこれでした」と見せる間が無くなる。
 
-        AI が押していないラウンドでは受け取らない。人間が押した後に
+        AI が押していないラウンドでは受け取らない（ai_buzzed）。人間が押した後に
         遅れて届いた合議結果で、投影に AI の回答が出てしまうため。
+        受け付けるかは ai_buzzed で決め、その時点の buzzed が誰かは見ない。
+        AI が不正解で継続した後に、最初の合議結果が届くこともあるため。
 
         **同じラウンドで何度でも上書きできる。** 出題者フロントは早期確定
         （2 モデル一致）で先に送り、残りのモデルの応答が届くたびに送り直す。
@@ -200,7 +218,7 @@ class Room:
         """
         if round_id != self.round_id:
             return False
-        if self.buzzed is None or not self.buzzed.is_ai:
+        if not self.ai_buzzed:
             return False
 
         self.ai_answer = answer
@@ -255,6 +273,9 @@ class Room:
         self.judgement = None
         # 前問の AI の回答を持ち越さない
         self.ai_answer = None
+        self.ai_buzzed = False
+        self.buzzed_once = False
+        self.reading_done = False
 
         # ラウンドが変わればお手つきは解除する
         for player in self.players.values():
@@ -301,7 +322,14 @@ class Room:
         if player.locked_out:
             return BuzzResult(accepted=False, reason="locked_out")
 
+        # 一度誰かが押したラウンドでは AI は押せない（継続後の押し直しを許さない）
+        if player.is_ai and self.buzzed_once:
+            return BuzzResult(accepted=False, reason="locked_out")
+
         self.buzzed = player
+        self.buzzed_once = True
+        if player.is_ai:
+            self.ai_buzzed = True
         self.phase = "buzzed"
         # --- ここまで await 禁止 ---
 
@@ -313,9 +341,17 @@ class Room:
         締め切るのは出題者が time_up を押したとき。読み切ってすぐ締め切ると、
         考えてから押す間が無くなる。
         """
-        if round_id != self.round_id or self.phase != "reading":
+        if round_id != self.round_id:
+            return False
+        if self.phase == "buzzed":
+            # 音声が終わるのと早押しがほぼ同時だと、buzzed の後に届く。
+            # フラグだけ立て、継続したときに readingEnded へ戻れるようにする
+            self.reading_done = True
+            return True
+        if self.phase != "reading":
             return False
         self.phase = "readingEnded"
+        self.reading_done = True
         return True
 
     def time_up(self, round_id: int) -> bool:
@@ -333,13 +369,17 @@ class Room:
         return True
 
     def judge(self, round_id: int, correct: bool) -> bool:
-        """出題者が正誤を判定する。正解を確認した後（check）に押す。
+        """出題者が正誤を判定する。
 
-        誤答でもその問題は終わり、result へ進む。同じ問題で 2 人目の buzz を
-        受け付ける運用（ダブルチャンス）は行わない方針。
+        - check / timeUp から: 従来どおり result へ進む（誤答でも終わる）
+        - buzzed から（チェックを経ない。正解は司会者のスマホで確かめる）:
+          正解なら result。不正解なら押した人を locked_out にして問題を続ける。
+          check から続けないのは、正解を投影した後では答えが全員に見えるため。
         """
-        if round_id != self.round_id or self.phase not in ("check", "timeUp"):
+        if round_id != self.round_id or self.phase not in ("check", "timeUp", "buzzed"):
             return False
+
+        from_buzzed = self.phase == "buzzed"
 
         if self.buzzed is not None:
             self.judgement = JudgementView(
@@ -352,6 +392,14 @@ class Room:
         else:
             # 押されずに読み切った場合。判定対象の回答者が居ない
             self.judgement = None
+
+        if from_buzzed and not correct:
+            # ai_answer と ai_buzzed は残す。継続後に届く合議結果を受け取り、
+            # 正解を出す phase で全体を出すため
+            self.buzzed = None
+            self.judgement = None
+            self._resume_reading()
+            return True
 
         self.phase = "result"
         return True
@@ -367,10 +415,18 @@ class Room:
         if self.question is None:
             return False
 
+        if self.buzzed is not None and self.buzzed.is_ai:
+            # 判定を経ない押し間違いなので、AI の回答も後の result で出さない
+            self.ai_buzzed = False
+            self.ai_answer = None
         self.buzzed = None
         self.judgement = None
-        self.phase = "reading"
+        self._resume_reading()
         return True
+
+    def _resume_reading(self) -> None:
+        """続ける。読み切っていれば readingEnded、そうでなければ reading へ戻す。"""
+        self.phase = "readingEnded" if self.reading_done else "reading"
 
     def next_question(self) -> None:
         """出題待ちへ戻す。"""
@@ -378,12 +434,17 @@ class Room:
         self.question = None
         self.buzzed = None
         self.judgement = None
+        # スマホには phase を問わず AI の回答を送るので、idle に前問の回答を残さない
+        self.ai_answer = None
+        self.ai_buzzed = False
         for player in self.players.values():
             player.locked_out = False
 
     # ------------------------------------------------------------ 配信
 
-    def to_state_message(self, *, for_host: bool) -> RoomStateMessage:
+    def to_state_message(
+        self, *, for_host: bool, for_controller: bool = False
+    ) -> RoomStateMessage:
         """現在の状態を組み立てる。
 
         問題文と正解は出題者にだけ送る。回答者の画面に問題文が出てしまうと
@@ -392,7 +453,7 @@ class Room:
         names = self.display_names()
 
         question_view: QuestionView | None = None
-        if for_host and self.question is not None:
+        if (for_host or for_controller) and self.question is not None:
             question_view = QuestionView(
                 id=self.question.id,
                 text=self.question.text,
@@ -405,7 +466,7 @@ class Room:
                 # 表示するかどうかの判断をフロントに委ねず、ここで落とす。
                 answers=(
                     self.question.answers
-                    if self.phase in ANSWER_VISIBLE_PHASES
+                    if for_controller or self.phase in ANSWER_VISIBLE_PHASES
                     else None
                 ),
             )
@@ -433,16 +494,30 @@ class Room:
             buzzed=buzzed_view,
             question=question_view,
             judgement=self.judgement,
-            # 正解と同じ phase でのみ出す。早い phase で載せると、投影を
-            # 見ている参加者が AI の答えを読んでそのまま答えられてしまう。
-            # 回答者にも送らない（投影と同じ情報しか見せない原則）。
-            # AI の回答は正解より早く出す（buzzed から）。正解ではないため
-            # 参加者が読んでも得をせず、解答権も既に確定している。
-            ai_answer=(
-                self.ai_answer
-                if for_host and self.phase in AI_ANSWER_VISIBLE_PHASES
-                else None
-            ),
+            ai_answer=self._ai_answer_view(for_host, for_controller),
             remaining_questions=self._shuffler.remaining,
             total_questions=self._shuffler.total,
         )
+
+    def _ai_answer_view(
+        self, for_host: bool, for_controller: bool
+    ) -> AiAnswerView | None:
+        """送り先に見せてよい AI の回答。
+
+        司会者のスマホ（投影に映らない）には、押した時点から全体を送る。
+        投影（出題者接続）は 2 段で、AI が回答権を持つ buzzed の間は総合回答だけ、
+        全体は正解を出す phase で出す。AI が不正解で継続した後に人間が押した
+        buzzed では載せない（各モデルの回答が、他の参加者の手がかりになるため）。
+        回答者には送らない。
+        """
+        if self.ai_answer is None:
+            return None
+        if for_controller:
+            return self.ai_answer
+        if not for_host:
+            return None
+        if self.phase in ANSWER_VISIBLE_PHASES:
+            return self.ai_answer
+        if self.phase == "buzzed" and self.buzzed is not None and self.buzzed.is_ai:
+            return AiAnswerView(answer=self.ai_answer.answer)
+        return None

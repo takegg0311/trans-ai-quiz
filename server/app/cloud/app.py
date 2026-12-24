@@ -19,7 +19,8 @@ from pydantic import BaseModel, Field, TypeAdapter, ValidationError
 
 from ..judge.router import router as judge_router
 from ..llm.router import health as llm_health, predict as llm_predict
-from ..protocol import BuzzAcceptedMessage, BuzzRejectedMessage, ClientMessage, ErrorMessage, WelcomeMessage
+from ..protocol import (BuzzAcceptedMessage, BuzzRejectedMessage, ClientMessage, ErrorMessage,
+                        JudgedMessage, WelcomeMessage)
 from ..quiz import REPO_ROOT, QuizDataError
 from ..room import Room
 from ..web_static import html_response
@@ -358,6 +359,12 @@ def create_app(settings: Settings, states: IStateStore, objects: IObjectStore) -
                             else:
                                 await manager.send(socket, BuzzRejectedMessage(round_id=message.round_id,
                                     reason=result.reason or "wrong_phase"))
+                        elif message.type == "judge" and result.player_id is not None:
+                            # SE は出題者接続にだけ送り、room_state より先に届ける
+                            judged = JudgedMessage(round_id=message.round_id, player_id=result.player_id,
+                                                   correct=result.correct)
+                            for host_socket in list(manager.hosts):
+                                await manager.send(host_socket, judged)
                         await publish(value)
                 except ValidationError:
                     await manager.send(socket, ErrorMessage(code="invalid_message", message="メッセージの形式が不正です。"))

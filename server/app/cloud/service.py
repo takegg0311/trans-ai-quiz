@@ -53,6 +53,16 @@ class SetNotLoaded(Exception):
 
 
 @dataclass(frozen=True)
+class JudgeResult:
+    """judge の結果。judged の送信先と回答者を、呼び出し側へ返す。"""
+
+    accepted: bool
+    # 呼び出した時点で判定の対象になった回答者。居なければ None
+    player_id: str | None = None
+    correct: bool = False
+
+
+@dataclass(frozen=True)
 class PreparedSet:
     set_id: str
     name: str
@@ -332,7 +342,13 @@ def execute(room: Room, value: Document, message: Any, player_id: str | None, is
     elif kind in ("reading_ended", "time_up", "check", "release"):
         return getattr(room, kind)(message.round_id)
     elif kind == "judge":
-        return room.judge(message.round_id, message.correct)
+        # 継続すると buzzed が空になるので、判定の対象は呼ぶ前に控える
+        target = room.buzzed
+        accepted = room.judge(message.round_id, message.correct)
+        if accepted and room.phase in ("reading", "readingEnded"):
+            # 継続: 再開後の AI の文脈を持ち越さない
+            value["ai_context"] = ""
+        return JudgeResult(accepted, target.id if target else None, message.correct)
     elif kind == "next":
         if room.phase not in ("result", "timeUp"):
             raise HTTPException(409, "現在の問題を終了してください。")

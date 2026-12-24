@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import pytest
 
+from app.protocol import AiAnswerView, AiModelAnswerView
 from app.quiz import Question
 from app.room import Room
 
@@ -318,13 +319,14 @@ class TestReadingEnded:
         assert started_room.reading_ended(started_room.round_id - 1) is False
         assert started_room.phase == "reading"
 
-    def test_押された後なら無視する(self, started_room: Room) -> None:
+    def test_押された後は_phase_を変えずフラグだけ立てる(self, started_room: Room) -> None:
         """buzz と読み切りが競合しても、先に成立した buzz を優先する。"""
         player_id = next(iter(started_room.players))
         started_room.buzz(player_id, started_room.round_id)
 
-        assert started_room.reading_ended(started_room.round_id) is False
+        assert started_room.reading_ended(started_room.round_id) is True
         assert started_room.phase == "buzzed"
+        assert started_room.reading_done is True
 
 
 class TestTimeUp:
@@ -406,7 +408,7 @@ class TestJudge:
         assert started_room.phase == "result"
         assert started_room.judgement is None
 
-    @pytest.mark.parametrize("phase", ["reading", "readingEnded", "buzzed"])
+    @pytest.mark.parametrize("phase", ["reading", "readingEnded"])
     def test_check_の前は判定できない(self, started_room: Room, phase: str) -> None:
         """正解を確認する前に判定させない。"""
         started_room.phase = phase  # type: ignore[assignment]
@@ -577,3 +579,200 @@ class TestStateMessage:
 
         # 組み直した 2 問から 1 問取った状態
         assert room.to_state_message(for_host=True).remaining_questions == 1
+
+
+def _buzz(room: Room, player_id: str) -> None:
+    assert room.buzz(player_id, room.round_id).accepted
+
+
+class TestJudgeFromBuzzed:
+    """チェックを経ずに buzzed から判定する。不正解なら問題を続ける。"""
+
+    def test_正解なら_result(self, started_room: Room) -> None:
+        player_id = next(iter(started_room.players))
+        _buzz(started_room, player_id)
+
+        assert started_room.judge(started_room.round_id, correct=True) is True
+        assert started_room.phase == "result"
+        assert started_room.judgement is not None and started_room.judgement.correct
+
+    def test_不正解なら押した人をお手つきにして_reading_へ戻る(self, started_room: Room) -> None:
+        player_id = next(iter(started_room.players))
+        _buzz(started_room, player_id)
+
+        assert started_room.judge(started_room.round_id, correct=False) is True
+        assert started_room.phase == "reading"
+        assert started_room.buzzed is None
+        assert started_room.judgement is None
+        assert started_room.players[player_id].locked_out is True
+
+    def test_読み切った後の不正解は_readingended_へ戻る(self, started_room: Room) -> None:
+        player_id = next(iter(started_room.players))
+        started_room.reading_ended(started_room.round_id)
+        _buzz(started_room, player_id)
+
+        started_room.judge(started_room.round_id, correct=False)
+
+        assert started_room.phase == "readingEnded"
+
+    def test_buzzed_の間に読み切りが届いても継続後は_readingended(self, started_room: Room) -> None:
+        player_id = next(iter(started_room.players))
+        _buzz(started_room, player_id)
+        started_room.reading_ended(started_room.round_id)
+
+        started_room.judge(started_room.round_id, correct=False)
+
+        assert started_room.phase == "readingEnded"
+
+    def test_継続後は別の参加者が押せて_押した本人は押せない(self, started_room: Room) -> None:
+        first = next(iter(started_room.players))
+        second = started_room.join("次郎", None).id
+        _buzz(started_room, first)
+        started_room.judge(started_room.round_id, correct=False)
+
+        assert started_room.buzz(first, started_room.round_id).reason == "locked_out"
+        assert started_room.buzz(second, started_room.round_id).accepted is True
+
+    def test_check_からの不正解は従来どおり_result(self, started_room: Room) -> None:
+        player_id = next(iter(started_room.players))
+        _buzz(started_room, player_id)
+        started_room.check(started_room.round_id)
+
+        started_room.judge(started_room.round_id, correct=False)
+
+        assert started_room.phase == "result"
+        assert started_room.judgement is not None and not started_room.judgement.correct
+
+    def test_readingended_で押されて_release_しても_readingended(self, started_room: Room) -> None:
+        player_id = next(iter(started_room.players))
+        started_room.reading_ended(started_room.round_id)
+        _buzz(started_room, player_id)
+
+        started_room.release(started_room.round_id)
+
+        assert started_room.phase == "readingEnded"
+
+    def test_start_question_で_reading_done_は下りる(self, started_room: Room) -> None:
+        started_room.reading_ended(started_room.round_id)
+        started_room.phase = "result"
+        started_room.next_question()
+        started_room.start_question()
+
+        assert started_room.reading_done is False
+
+
+class TestBuzzedOnce:
+    def test_人間が押した後は_ai_の_buzz_を拒否する(self, started_room: Room) -> None:
+        human = next(iter(started_room.players))
+        ai = started_room.join_ai("AI")
+        _buzz(started_room, human)
+        started_room.judge(started_room.round_id, correct=False)
+
+        result = started_room.buzz(ai.id, started_room.round_id)
+
+        assert result.accepted is False and result.reason == "locked_out"
+
+    def test_release_では下りない(self, started_room: Room) -> None:
+        human = next(iter(started_room.players))
+        ai = started_room.join_ai("AI")
+        _buzz(started_room, human)
+        started_room.release(started_room.round_id)
+
+        assert started_room.buzz(ai.id, started_room.round_id).accepted is False
+
+    def test_次の出題で下りる(self, started_room: Room) -> None:
+        human = next(iter(started_room.players))
+        ai = started_room.join_ai("AI")
+        _buzz(started_room, human)
+        started_room.judge(started_room.round_id, correct=True)
+        started_room.next_question()
+        started_room.start_question()
+
+        assert started_room.buzz(ai.id, started_room.round_id).accepted is True
+
+
+def _ai_answer() -> AiAnswerView:
+    return AiAnswerView(
+        answer="富士山",
+        reason="2/2",
+        models=[AiModelAnswerView(label="Claude", answer="富士山", elapsed_ms=1)],
+    )
+
+
+class TestAiAnswerExposure:
+    def test_ai_が押した_buzzed_では総合回答だけを投影へ出す(self, started_room: Room) -> None:
+        ai = started_room.join_ai("AI")
+        _buzz(started_room, ai.id)
+        assert started_room.set_ai_answer(started_room.round_id, _ai_answer())
+
+        shown = started_room.to_state_message(for_host=True).ai_answer
+        assert shown is not None
+        assert shown.answer == "富士山" and shown.models == [] and shown.reason == ""
+
+    def test_スマホには押した時点から全体を出す(self, started_room: Room) -> None:
+        ai = started_room.join_ai("AI")
+        _buzz(started_room, ai.id)
+        started_room.set_ai_answer(started_room.round_id, _ai_answer())
+
+        shown = started_room.to_state_message(for_host=False, for_controller=True).ai_answer
+        assert shown is not None and len(shown.models) == 1
+
+    def test_回答者には送らない(self, started_room: Room) -> None:
+        ai = started_room.join_ai("AI")
+        _buzz(started_room, ai.id)
+        started_room.set_ai_answer(started_room.round_id, _ai_answer())
+
+        assert started_room.to_state_message(for_host=False).ai_answer is None
+
+    def test_ai_の不正解で継続すると全体は_timeup_まで出ない(self, started_room: Room) -> None:
+        human = started_room.join("次郎", None)
+        ai = started_room.join_ai("AI")
+        _buzz(started_room, ai.id)
+        started_room.set_ai_answer(started_room.round_id, _ai_answer())
+        started_room.judge(started_room.round_id, correct=False)
+
+        assert started_room.ai_answer is not None
+        assert started_room.to_state_message(for_host=True).ai_answer is None
+        _buzz(started_room, human.id)
+        assert started_room.to_state_message(for_host=True).ai_answer is None
+
+        started_room.judge(started_room.round_id, correct=True)
+        shown = started_room.to_state_message(for_host=True).ai_answer
+        assert shown is not None and len(shown.models) == 1
+
+    def test_継続後に届いた_ai_answer_も受理する(self, started_room: Room) -> None:
+        ai = started_room.join_ai("AI")
+        _buzz(started_room, ai.id)
+        started_room.judge(started_room.round_id, correct=False)
+
+        assert started_room.set_ai_answer(started_room.round_id, _ai_answer()) is True
+
+    def test_人間の_release_では_ai_buzzed_は下りない(self, started_room: Room) -> None:
+        human = started_room.join("次郎", None)
+        ai = started_room.join_ai("AI")
+        _buzz(started_room, ai.id)
+        started_room.judge(started_room.round_id, correct=False)
+        _buzz(started_room, human.id)
+        started_room.release(started_room.round_id)
+
+        assert started_room.ai_buzzed is True
+        assert started_room.set_ai_answer(started_room.round_id, _ai_answer()) is True
+
+    def test_ai_の回答権を_release_すると回答も消える(self, started_room: Room) -> None:
+        ai = started_room.join_ai("AI")
+        _buzz(started_room, ai.id)
+        started_room.set_ai_answer(started_room.round_id, _ai_answer())
+        started_room.release(started_room.round_id)
+
+        assert started_room.ai_answer is None and started_room.ai_buzzed is False
+        assert started_room.set_ai_answer(started_room.round_id, _ai_answer()) is False
+
+    def test_next_で前問の_ai_回答はスマホにも載らない(self, started_room: Room) -> None:
+        ai = started_room.join_ai("AI")
+        _buzz(started_room, ai.id)
+        started_room.set_ai_answer(started_room.round_id, _ai_answer())
+        started_room.judge(started_room.round_id, correct=True)
+        started_room.next_question()
+
+        assert started_room.phase == "idle"
+        assert started_room.to_state_message(for_host=False, for_controller=True).ai_answer is None

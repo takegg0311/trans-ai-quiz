@@ -22,6 +22,7 @@ from .protocol import (
     BuzzRejectedMessage,
     ClientMessage,
     ErrorMessage,
+    JudgedMessage,
     WelcomeMessage,
 )
 from .room import Room
@@ -285,7 +286,20 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
                     if not _require_host(is_host):
                         await _deny(manager, websocket)
                         continue
+                    # 継続（buzzed からの不正解）では judge の後に buzzed が空になる
+                    # ので、判定の対象は呼ぶ前に控える
+                    target = room.buzzed
                     if room.judge(message.round_id, message.correct):
+                        if target is not None:
+                            # SE は投影（出題者接続）だけで鳴らす。回答者や
+                            # 物理ボタン中継器へは送らないので broadcast_raw は使わない。
+                            judged = JudgedMessage(
+                                round_id=room.round_id,
+                                player_id=target.id,
+                                correct=message.correct,
+                            )
+                            for websocket in list(manager.hosts):
+                                await manager.send(websocket, judged)
                         await manager.broadcast_state(room)
 
                 case "release":

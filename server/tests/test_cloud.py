@@ -745,3 +745,73 @@ def test_stale_document_with_deleted_object_returns_404(environment: Any) -> Non
         app.state.service._questions = {}
         for path in ("/api/questions", "/api/room", "/quiz_data/csvonly/0-csvonly.wav"):
             assert client.get(path).status_code == 404
+
+
+def test_snapshot_keeps_continuation_flags_and_reads_old_documents(environment: Any) -> None:
+    from app.cloud.snapshot import dump_room
+    settings, states, objects = environment
+    service = TournamentService(settings, states, objects)
+    event = service.start(archive(), 24)
+
+    def play(room: Any, value: Any) -> None:
+        room.join("one", None)
+        room.start_question()
+        room.reading_ended(room.round_id)
+        room.buzz("p_1", room.round_id)
+        room.judge(room.round_id, False)
+
+    value, _ = service.change(event["id"], play)
+    saved = value["room"]
+    assert (saved["reading_done"], saved["buzzed_once"], saved["ai_buzzed"]) == (True, True, False)
+    questions = service.questions(value)
+    restored = load_room(saved, questions)
+    assert restored.phase == "readingEnded" and restored.buzzed_once is True
+    ai = restored.join_ai("AI")
+    assert restored.buzz(ai.id, restored.round_id).accepted is False
+    # キーの無い既存ドキュメントは False として読む
+    legacy = {k: v for k, v in saved.items() if k not in ("reading_done", "ai_buzzed", "buzzed_once")}
+    old = load_room(legacy, questions)
+    assert (old.reading_done, old.ai_buzzed, old.buzzed_once) == (False, False, False)
+    assert dump_room(old)["buzzed_once"] is False
+
+
+def test_cloud_judged_goes_to_host_only_before_room_state(environment: Any) -> None:
+    settings, states, objects = environment
+    app = create_app(settings, states, objects)
+    headers = {"Origin": settings.public_url, "X-Quiz-Request": "1"}
+    with TestClient(app, base_url=settings.public_url) as client:
+        client.post("/api/session", json={"password": "password"}, headers=headers)
+        client.post("/api/tournament", content=archive(), headers=headers)
+        query = client.get("/api/room").json()["join_url"].split("?", 1)[1]
+        origin = {"origin": settings.public_url}
+        with client.websocket_connect("wss://quiz.example/ws?role=host", headers=origin) as host, \
+                client.websocket_connect("wss://quiz.example/ws?" + query, headers=origin) as player:
+            host.send_json({"type": "host_hello"})
+            _receive_until(host, "welcome")
+            player.send_json({"type": "join", "name": "一人目"})
+            _receive_until(player, "welcome")
+            host.send_json({"type": "start_question"})
+            round_id = 0
+            while round_id < 1:
+                round_id = _receive_until(host, "room_state")["round_id"]
+            player.send_json({"type": "buzz", "round_id": round_id})
+            _receive_until(host, "buzz_accepted")
+            host.send_json({"type": "judge", "round_id": round_id, "correct": False})
+            seen = []
+            while True:
+                message = host.receive_json()
+                seen.append(message["type"])
+                if message["type"] == "room_state" and message["phase"] == "reading" and "judged" in seen:
+                    break
+                assert len(seen) < 30
+            assert seen.index("judged") < len(seen) - 1
+            # 回答者には judged を送らない（continuing の room_state まで読み切って確かめる）
+            player_types = []
+            while True:
+                message = player.receive_json()
+                player_types.append(message["type"])
+                if message["type"] == "room_state" and message["phase"] == "reading" \
+                        and message["players"][0]["locked_out"]:
+                    break
+                assert len(player_types) < 30
+            assert "judged" not in player_types

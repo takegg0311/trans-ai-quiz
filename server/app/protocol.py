@@ -294,9 +294,10 @@ class RoomStateMessage(BaseModel):
     # 回答者へは None にして送る
     question: QuestionView | None = None
     judgement: JudgementView | None = None
-    # AI の回答。正解と同じ phase でのみ載せる（ANSWER_VISIBLE_PHASES）。
-    # 早い phase で載せると、投影を見ている参加者が AI の答えを読んで
-    # そのまま答えられてしまう。
+    # AI の回答。出題者接続（投影）には 2 段で載せる: AI が回答権を持つ buzzed の
+    # 間は総合回答（answer）だけ、正解を出す phase（ANSWER_VISIBLE_PHASES）で全体。
+    # 早く全体を出すと、AI が不正解で継続した後に、他の参加者が各モデルの回答を
+    # 手がかりにできてしまう。回答者には送らない。
     ai_answer: AiAnswerView | None = None
     # この一巡で未出題の問題数と全問数。出題者が残りを把握するために使う。
     # 正解の手がかりにはならないので回答者にも送るが、表示するのは出題者画面だけ。
@@ -311,6 +312,18 @@ class BuzzAcceptedMessage(BaseModel):
     round_id: int
     player_id: str
     name: str
+
+
+class JudgedMessage(BaseModel):
+    """判定が受理された。出題者接続にだけ送り、正誤の SE を鳴らすのに使う。
+
+    room_state より先に送る。判定の対象になる回答者（buzzed）が居たときだけ。
+    """
+
+    type: Literal["judged"] = "judged"
+    round_id: int
+    player_id: str
+    correct: bool
 
 
 class BuzzRejectedMessage(BaseModel):
@@ -330,5 +343,6 @@ ServerMessage = (
     | RoomStateMessage
     | BuzzAcceptedMessage
     | BuzzRejectedMessage
+    | JudgedMessage
     | ErrorMessage
 )
