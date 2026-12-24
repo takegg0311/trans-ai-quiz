@@ -61,10 +61,9 @@ export type AiModelAnswerView = {
 };
 
 /**
- * AI の回答。正解と同じ phase でのみ投影へ出る。
- *
- * 合議が固まった時点ではなく、出題者が check を押して正解が出るのと
- * 同じタイミングで見せる。
+ * AI の回答。投影へは 2 段で出る。AI が回答権を持つ buzzed の間は総合回答
+ * （answer）だけで、各モデルの回答（models）と予測した問題文は正解を出す
+ * phase（check / timeUp / result）で出る。司会者のスマホには押した時点から全体が出る。
  */
 export type AiAnswerView = {
   /** 合議で採用された回答。全モデルが失敗した場合は null */
@@ -144,6 +143,8 @@ export type ClientMessage =
   | { type: 'next' }
   | { type: 'resume' }
   | { type: 'ai_toggle'; enabled: boolean }
+  /** 司会者のスマホ操作の ON/OFF（クラウド版）。主催者の接続だけが送れる */
+  | { type: 'controller_toggle'; enabled: boolean }
   | { type: 'ai_context'; round_id: number; read_text: string };
 
 // ---------------------------------------------------- サーバ → クライアント
@@ -152,7 +153,7 @@ export type WelcomeMessage = {
   type: 'welcome';
   player_id: string;
   token: string;
-  role: 'player' | 'host';
+  role: 'player' | 'host' | 'controller';
 };
 
 export type RoomStateMessage = {
@@ -160,6 +161,8 @@ export type RoomStateMessage = {
   paused?: boolean;
   version?: number;
   ai_enabled?: boolean;
+  /** 司会者のスマホ操作が ON か（クラウド版）。ON の間、投影は進行ボタンを出さない */
+  controller_enabled?: boolean;
   ai_read_text?: string;
   round_id: number;
   phase: Phase;
@@ -168,7 +171,7 @@ export type RoomStateMessage = {
   question: QuestionView | null;
   judgement: JudgementView | null;
   /**
-   * AI の回答。正解と同じ phase でのみ載る（check / timeUp / result）。
+   * AI の回答。投影へは 2 段（buzzed の間は answer のみ、check / timeUp / result で全体）。
    * 回答者へは常に null で送られる。
    */
   ai_answer: AiAnswerView | null;
@@ -191,6 +194,18 @@ export type BuzzRejectedMessage = {
   reason: BuzzRejectReason;
 };
 
+/**
+ * 判定が受理された。出題者接続（投影）にだけ、room_state より先に届く。
+ * 正誤の SE をこれで鳴らす（スマホから判定しても投影で鳴らすため）。
+ * 判定の対象になる回答者が居たときだけ送られる。
+ */
+export type JudgedMessage = {
+  type: 'judged';
+  round_id: number;
+  player_id: string;
+  correct: boolean;
+};
+
 export type ErrorMessage = {
   type: 'error';
   code: string;
@@ -202,6 +217,7 @@ export type ServerMessage =
   | RoomStateMessage
   | BuzzAcceptedMessage
   | BuzzRejectedMessage
+  | JudgedMessage
   | ErrorMessage;
 
 /** 押せなかった理由を、回答者に見せる文言にする */

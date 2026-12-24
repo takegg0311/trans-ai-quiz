@@ -34,6 +34,7 @@ export default defineConfig({
       input: {
         host: resolve(__dirname, 'host.html'),
         player: resolve(__dirname, 'player.html'),
+        controller: resolve(__dirname, 'controller.html'),
       },
     },
   },

@@ -14,16 +14,17 @@ const RECONNECT_DELAYS_MS = [500, 1000, 2000, 5000] as const;
 export type ConnectionStatus = 'connecting' | 'open' | 'closed' | 'ended';
 
 type Options = {
-  role?: 'host';
+  role?: 'host' | 'controller';
   /** 接続が確立したとき。join / host_hello を送るために使う */
   onOpen?: (send: (message: ClientMessage) => void) => void;
   onMessage?: (message: ServerMessage) => void;
 };
 
-function socketUrl(role?: 'host'): string {
+function socketUrl(role?: 'host' | 'controller'): string {
   const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
   const query = new URLSearchParams(window.location.search);
   query.delete('token');
+  query.delete('pair');
   if (role) query.set('role', role);
   return `${protocol}//${window.location.host}/ws?${query}`;
 }
