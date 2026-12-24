@@ -3,18 +3,15 @@
     idle ──start_question──▶ reading ──audio終了──▶ readingEnded ──time_up──▶ timeUp
                                 │ buzz                  │ buzz                   │
                                 ▼    ┌──────────────────┘                        │
-                             buzzed ─┤                                           │
-                                │    ├─release（押し間違いの取り消し）─┐         │
-                                │    └─judge(不正解)（続ける）────────┤         │
-                                │                       reading / readingEnded ◀┘
-                                │                  （reading_done で戻り先が決まる）
-                              check
-                                │ judge(正解) は buzzed からも受け付ける（→ result）
-                                ▼                                                ▼
-                             check ──judge──▶ result ◀───────── judge ───────────┘
-                                                 │
-                                               next ──▶ idle
+                             buzzed ◀┘                                           │
+                              │ │ │                                              │
+                              │ │ └─ check ──▶ check ──judge──▶ result ◀─ judge ─┘
+                              │ └─── judge(正解) ───────────────▶ result
+                              ├───── judge(不正解)（続ける）──┐
+                              └───── release（押し間違い）────┴▶ reading / readingEnded
+                                                 result ──next──▶ idle
 
+reading / readingEnded のどちらへ戻るかは reading_done（音声を読み切ったか）で決める。
 buzzed からの judge が不正解なら、押した人を locked_out にして問題を続ける。
 投影に正解を出さずに判定する（司会者のスマホで正解を見る）ための経路で、
 check を経た不正解は従来どおり result で終わる（正解を投影した後で続けると
