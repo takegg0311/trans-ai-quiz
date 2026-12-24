@@ -243,6 +243,13 @@ class AiToggleMessage(BaseModel):
     enabled: bool
 
 
+class ControllerToggleMessage(BaseModel):
+    """司会者のスマホ操作の ON/OFF。主催者の接続だけが送れる（クラウド版）。"""
+
+    type: Literal["controller_toggle"] = "controller_toggle"
+    enabled: bool
+
+
 class AiContextMessage(BaseModel):
     type: Literal["ai_context"] = "ai_context"
     round_id: int
@@ -269,6 +276,7 @@ ClientMessage = Annotated[
     | NextMessage
     | ResumeMessage
     | AiToggleMessage
+    | ControllerToggleMessage
     | AiContextMessage,
     Field(discriminator="type"),
 ]
@@ -282,7 +290,7 @@ class WelcomeMessage(BaseModel):
     player_id: str
     # localStorage に保存し、次回の join に載せてもらう
     token: str
-    role: Literal["player", "host"]
+    role: Literal["player", "host", "controller"]
 
 
 class RoomStateMessage(BaseModel):

@@ -26,8 +26,9 @@ from ..room import Room
 from ..web_static import html_response
 from ..ws import ConnectionManager
 from .archive import MAX_ZIP_BYTES, unpack
-from .auth import COOKIE, check_origin, issue, session
-from .service import Settings, TournamentService, execute, object_name
+from ..controller import cookie_options, controller_state, is_allowed_operation, is_qualified
+from .auth import CONTROLLER_COOKIE, COOKIE, check_origin, controller_session, issue, issue_controller, session
+from .service import Settings, TournamentService, execute, execute_controller, object_name
 from .snapshot import load_room
 from .store import CloudStorageStore, Document, FirestoreStore, IObjectStore, IStateStore
 
@@ -38,6 +39,10 @@ class Login(BaseModel):
     password: str = Field(max_length=1024)
 
 
+class Pairing(BaseModel):
+    token: str = Field(max_length=256)
+
+
 def create_app(settings: Settings, states: IStateStore, objects: IObjectStore) -> FastAPI:
     service = TournamentService(settings, states, objects)
     manager = ConnectionManager()
@@ -46,6 +51,8 @@ def create_app(settings: Settings, states: IStateStore, objects: IObjectStore) -
     sockets: dict[WebSocket, str] = {}
     last_version: dict[WebSocket, int] = {}
     deadlines: dict[WebSocket, float] = {}
+    # 司会者のスマホ接続。接続ごとの epoch は deadlines と同じ形で持ち、後始末も揃える
+    controller_epochs: dict[WebSocket, int] = {}
     changed = asyncio.Event()
     asset_cache: dict[str, tempfile.TemporaryDirectory] = {}
     adapter = TypeAdapter(ClientMessage)
@@ -55,17 +62,42 @@ def create_app(settings: Settings, states: IStateStore, objects: IObjectStore) -
         for socket in list(sockets):
             if sockets[socket] != value["id"]:
                 continue
+            if socket in controller_epochs and not is_qualified(value, controller_epochs[socket]):
+                # OFF にされた・別の端末に切り替わった。正解が流れ続けないよう閉じる
+                await drop(socket, code=4403, reason="forbidden")
+                continue
             if last_version.get(socket, -1) >= value["version"]:
                 continue
             last_version[socket] = value["version"]
-            message = room.to_state_message(for_host=socket in manager.hosts).model_dump()
-            message.update(paused=value["paused"], version=value["version"])
+            if socket in controller_epochs:
+                message = controller_state(room, paused=value["paused"], version=value["version"],
+                                           controller_enabled=True)
+            else:
+                message = room.to_state_message(for_host=socket in manager.hosts).model_dump()
+                message.update(paused=value["paused"], version=value["version"],
+                               controller_enabled=value.get("controller_enabled", False))
             if socket in manager.hosts:
                 message.update(ai_enabled=value.get("ai_enabled", False), ai_read_text=value.get("ai_context", ""))
             try:
                 await socket.send_json(message)
             except (RuntimeError, WebSocketDisconnect):
                 pass
+
+    async def drop(socket: WebSocket, *, code: int, reason: str = "") -> None:
+        try:
+            await socket.send_json({"type": "error", "code": "forbidden",
+                                    "message": "スマホの接続が無効になりました。"})
+            await socket.close(code=code, reason=reason)
+        except (RuntimeError, WebSocketDisconnect):
+            pass
+        forget(socket)
+
+    def forget(socket: WebSocket) -> None:
+        sockets.pop(socket, None)
+        deadlines.pop(socket, None)
+        last_version.pop(socket, None)
+        controller_epochs.pop(socket, None)
+        manager.hosts.discard(socket)
 
     async def close_ended(value: Document | None) -> None:
         for socket, event_id in list(sockets.items()):
@@ -77,10 +109,7 @@ def create_app(settings: Settings, states: IStateStore, objects: IObjectStore) -
                 await socket.close(code=4404)
             except (RuntimeError, WebSocketDisconnect):
                 pass
-            sockets.pop(socket, None)
-            deadlines.pop(socket, None)
-            last_version.pop(socket, None)
-            manager.hosts.discard(socket)
+            forget(socket)
             for player_id, player_socket in list(manager.players.items()):
                 if player_socket is socket:
                     manager.players.pop(player_id, None)
@@ -173,6 +202,15 @@ def create_app(settings: Settings, states: IStateStore, objects: IObjectStore) -
                             secure=settings.secure_cookie, samesite="strict",
                             max_age=max(1, int(until - service.clock())), path="/")
 
+    async def controller_credential(request: Request) -> tuple[dict[str, Any], Document]:
+        """スマホの Cookie が今も有効か。OFF・epoch の食い違い・期限切れは拒否する。"""
+        credential = controller_session(request, settings, service.clock())
+        value = await asyncio.to_thread(service.read)
+        value = service.require(value, credential["event"])
+        if not is_qualified(value, credential["epoch"]):
+            raise HTTPException(403, "スマホの接続が無効です。大会設定の QR から接続し直してください。")
+        return credential, value
+
     @app.exception_handler(QuizDataError)
     async def invalid_quiz(request: Request, error: QuizDataError) -> JSONResponse:
         return JSONResponse({"detail": str(error)}, status_code=422)
@@ -197,6 +235,32 @@ def create_app(settings: Settings, states: IStateStore, objects: IObjectStore) -
     @app.get("/api/session")
     async def session_info(request: Request) -> dict[str, object]:
         value = await host(request)
+        return {"active": True, "id": value["id"], "expires_at": value["expires_at"]}
+
+    @app.post("/api/controller/pairing")
+    async def controller_pairing(request: Request) -> dict[str, object]:
+        value = await host(request)
+        async with lock:
+            token, expires_at = await asyncio.to_thread(service.issue_pairing, value["id"])
+        return {"url": f"{settings.public_url.rstrip('/')}/controller?pair={token}", "expires_at": expires_at}
+
+    @app.post("/api/controller/session")
+    async def controller_pair(body: Pairing, response: Response) -> dict[str, object]:
+        value = await asyncio.to_thread(service.read)
+        if not service.active(value):
+            raise HTTPException(410, "大会は終了しています。")
+        async with lock:
+            epoch, expires_at = await asyncio.to_thread(service.pair_controller, value["id"], body.token)
+            response.set_cookie(CONTROLLER_COOKIE, issue_controller(settings, value["id"], epoch, expires_at),
+                                **cookie_options(secure=settings.secure_cookie,
+                                                 max_age=int(expires_at - service.clock())))
+            # 前の端末をすぐ締め出す（監視ループを待たない）
+            await publish(await asyncio.to_thread(service.read))
+        return {"active": True, "expires_at": expires_at}
+
+    @app.get("/api/controller/session")
+    async def controller_session_info(request: Request) -> dict[str, object]:
+        _, value = await controller_credential(request)
         return {"active": True, "id": value["id"], "expires_at": value["expires_at"]}
 
     async def receive_zip(request: Request) -> bytes:
@@ -298,6 +362,8 @@ def create_app(settings: Settings, states: IStateStore, objects: IObjectStore) -
         connection_id = os.urandom(16).hex()
         event_id = ""
         is_host = False
+        # 司会者のスマホ。資格は接続時・各操作のトランザクション内・publish の 3 か所で確かめる
+        controller_epoch: int | None = None
         try:
             check_origin(socket, settings)
             async with lock:
@@ -307,18 +373,34 @@ def create_app(settings: Settings, states: IStateStore, objects: IObjectStore) -
                     credential = session(socket, settings, service.clock())
                     event_id = credential["event"]
                     is_host = True
+                elif socket.query_params.get("role") == "controller":
+                    credential = controller_session(socket, settings, service.clock())
+                    event_id = credential["event"]
+                    controller_epoch = credential["epoch"]
                 value = service.require(value, event_id)
-                if not is_host and not secrets_equal(socket.query_params.get("key", ""), value["join_key"]):
+                if controller_epoch is not None and not is_qualified(value, controller_epoch):
+                    raise HTTPException(403, "スマホの接続が無効です。")
+                if not is_host and controller_epoch is None \
+                        and not secrets_equal(socket.query_params.get("key", ""), value["join_key"]):
                     raise HTTPException(403, "参加 URL が無効です。")
                 await socket.accept()
                 sockets[socket] = event_id
                 deadlines[socket] = value["expires_at"]
+                if controller_epoch is not None:
+                    controller_epochs[socket] = controller_epoch
+                    last_version[socket] = value["version"]
+                    await manager.send(socket, WelcomeMessage(player_id="controller", token="", role="controller"))
+                    room = load_room(value["room"], await asyncio.to_thread(service.questions, value))
+                    await socket.send_json(controller_state(room, paused=value["paused"],
+                                                            version=value["version"], controller_enabled=True))
             while True:
                 raw = await socket.receive_text()
                 if len(raw) > 65536:
                     raise HTTPException(413, "メッセージが大きすぎます。")
                 try:
                     message = adapter.validate_json(raw)
+                    if controller_epoch is not None and not is_allowed_operation(message.type):
+                        raise HTTPException(403, "この操作はスマホからは行えません。")
                     # 出題者からの join は拒否。参加済み回答者は本人トークン付きの再 join（名前変更）だけ通す
                     if message.type == "join" and is_host:
                         raise HTTPException(409, "この接続は参加済みです。")
@@ -337,6 +419,8 @@ def create_app(settings: Settings, states: IStateStore, objects: IObjectStore) -
                             if player_id and message.type == "join":
                                 if document.get("connections", {}).get(player_id) != connection_id:
                                     raise HTTPException(409, "この接続は参加済みです。")
+                            if controller_epoch is not None:
+                                return execute_controller(room, document, message, controller_epoch)
                             result = execute(room, document, message, player_id, is_host)
                             if message.type == "join":
                                 document.setdefault("connections", {})[result.id] = connection_id
@@ -384,10 +468,7 @@ def create_app(settings: Settings, states: IStateStore, objects: IObjectStore) -
         except WebSocketDisconnect:
             pass
         finally:
-            sockets.pop(socket, None)
-            deadlines.pop(socket, None)
-            last_version.pop(socket, None)
-            manager.hosts.discard(socket)
+            forget(socket)
             if player_id:
                 if manager.players.get(player_id) is socket:
                     manager.players.pop(player_id, None)
@@ -407,6 +488,11 @@ def create_app(settings: Settings, states: IStateStore, objects: IObjectStore) -
         @app.get("/host")
         async def host_page() -> FileResponse:
             return html_response(dist / "host.html")
+
+        if (dist / "controller.html").is_file():
+            @app.get("/controller")
+            async def controller_page() -> FileResponse:
+                return html_response(dist / "controller.html")
 
         @app.get("/player")
         async def player_page() -> FileResponse:

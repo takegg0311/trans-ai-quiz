@@ -815,3 +815,239 @@ def test_cloud_judged_goes_to_host_only_before_room_state(environment: Any) -> N
                     break
                 assert len(player_types) < 30
             assert "judged" not in player_types
+
+
+# ---------------------------------------------------------------- スマホ操作
+
+
+class Phone:
+    """ホストと司会者スマホを 1 つの TestClient で扱う（Cookie は名前が別なので共存できる）。"""
+
+    def __init__(self, environment: Any) -> None:
+        self.settings, self.states, self.objects = environment
+        self.app = create_app(self.settings, self.states, self.objects)
+        self.headers = {"Origin": self.settings.public_url, "X-Quiz-Request": "1"}
+        self.origin = {"origin": self.settings.public_url}
+
+    def __enter__(self) -> "Phone":
+        self.client = TestClient(self.app, base_url=self.settings.public_url)
+        self.client.__enter__()
+        self.client.post("/api/session", json={"password": "password"}, headers=self.headers)
+        self.client.post("/api/tournament", content=archive(), headers=self.headers)
+        return self
+
+    def __exit__(self, *args: Any) -> None:
+        self.client.__exit__(*args)
+
+    def host_ws(self) -> Any:
+        return self.client.websocket_connect("wss://quiz.example/ws?role=host", headers=self.origin)
+
+    def phone_ws(self) -> Any:
+        return self.client.websocket_connect("wss://quiz.example/ws?role=controller", headers=self.origin)
+
+    def toggle(self, host: Any, enabled: bool) -> None:
+        host.send_json({"type": "controller_toggle", "enabled": enabled})
+
+    def pairing_token(self) -> str:
+        response = self.client.post("/api/controller/pairing", headers=self.headers)
+        assert response.status_code == 200, response.text
+        return response.json()["url"].split("pair=")[1]
+
+    def pair(self, token: str) -> Any:
+        return self.client.post("/api/controller/session", json={"token": token}, headers=self.headers)
+
+    def enable(self) -> None:
+        with self.host_ws() as host:
+            host.send_json({"type": "host_hello"})
+            _receive_until(host, "welcome")
+            self.toggle(host, True)
+            while not _receive_until(host, "room_state").get("controller_enabled"):
+                pass
+
+    def connect_phone(self) -> str:
+        """ペアリングして Cookie を返す。"""
+        response = self.pair(self.pairing_token())
+        assert response.status_code == 200, response.text
+        return self.client.cookies.get("quiz_controller")
+
+
+def test_pairing_token_is_single_use_and_expires(environment: Any) -> None:
+    with Phone(environment) as phone:
+        # OFF の間は発行できない
+        assert phone.client.post("/api/controller/pairing", headers=phone.headers).status_code == 409
+        phone.enable()
+        token = phone.pairing_token()
+        stored = phone.states.read("current")["controller_pairing"]
+        assert token not in json.dumps(stored)  # ハッシュと失効時刻だけを保存する
+        assert phone.pair(token).status_code == 200
+        assert phone.pair(token).status_code == 403  # 使用後
+        assert phone.pair("wrong").status_code == 403
+        # 失効後
+        token = phone.pairing_token()
+        document = phone.states.read("current")
+        document["controller_pairing"]["expires_at"] = 0
+        phone.states.values["current"] = document
+        assert phone.pair(token).status_code == 403
+
+
+def test_pairing_rejected_while_off_and_after_off(environment: Any) -> None:
+    with Phone(environment) as phone:
+        phone.enable()
+        token = phone.pairing_token()
+        with phone.host_ws() as host:
+            host.send_json({"type": "host_hello"})
+            _receive_until(host, "welcome")
+            phone.toggle(host, False)
+            while _receive_until(host, "room_state").get("controller_enabled"):
+                pass
+        assert phone.states.read("current")["controller_pairing"] is None
+        assert phone.pair(token).status_code == 403
+
+
+def test_second_phone_replaces_first(environment: Any) -> None:
+    with Phone(environment) as phone:
+        phone.enable()
+        first_cookie = phone.connect_phone()
+        assert phone.client.get("/api/controller/session").status_code == 200
+        with phone.phone_ws() as first:
+            _receive_until(first, "room_state")
+            second_cookie = phone.connect_phone()
+            assert second_cookie != first_cookie
+            # 前の端末の接続は閉じられる
+            error = _receive_until(first, "error")
+            assert error["code"] == "forbidden"
+        phone.client.cookies.set("quiz_controller", first_cookie)
+        assert phone.client.get("/api/controller/session").status_code == 403
+        phone.client.cookies.set("quiz_controller", second_cookie)
+        assert phone.client.get("/api/controller/session").status_code == 200
+
+
+def test_controller_cookie_is_not_a_host_cookie(environment: Any) -> None:
+    with Phone(environment) as phone:
+        phone.enable()
+        cookie = phone.connect_phone()
+        phone.client.cookies.delete("quiz_host")
+        phone.client.cookies.set("quiz_host", cookie)
+        assert phone.client.get("/api/room").status_code == 401
+        assert phone.client.get("/api/controller/session").status_code == 200
+
+
+def test_legacy_host_cookie_without_scope_still_works(environment: Any) -> None:
+    from app.cloud.auth import session as host_session
+    from app.controller import sign
+    settings = environment[0]
+    legacy = sign(settings.session_secret, {"event": "x", "exp": 9e12})
+    request = SimpleNamespace(cookies={"quiz_host": legacy})
+    assert host_session(request, settings)["event"] == "x"  # type: ignore[arg-type]
+
+
+def test_controller_sees_answers_but_projector_does_not(environment: Any) -> None:
+    with Phone(environment) as phone:
+        phone.enable()
+        phone.connect_phone()
+        with phone.host_ws() as host, phone.phone_ws() as controller:
+            host.send_json({"type": "host_hello"})
+            _receive_until(host, "welcome")
+            _receive_until(controller, "welcome")
+            controller.send_json({"type": "start_question"})
+            state = _receive_until(controller, "room_state")
+            while state["phase"] != "reading":
+                state = _receive_until(controller, "room_state")
+            assert state["question"]["answers"] is not None
+            assert state["controller_enabled"] is True
+            projector = _receive_until(host, "room_state")
+            while projector["phase"] != "reading":
+                projector = _receive_until(host, "room_state")
+            assert projector["question"]["answers"] is None
+            assert projector["controller_enabled"] is True
+
+
+def test_controller_cannot_send_non_progress_operations(environment: Any) -> None:
+    with Phone(environment) as phone:
+        phone.enable()
+        phone.connect_phone()
+        with phone.phone_ws() as controller:
+            _receive_until(controller, "welcome")
+            for kind in ({"type": "ai_buzz", "round_id": 1}, {"type": "check", "round_id": 1},
+                         {"type": "controller_toggle", "enabled": False}, {"type": "ai_toggle", "enabled": True},
+                         {"type": "host_hello"}):
+                controller.send_json(kind)
+                assert _receive_until(controller, "error")["code"] == "forbidden"
+        assert phone.states.read("current")["controller_enabled"] is True
+
+
+def test_turning_off_closes_controller_connection(environment: Any) -> None:
+    with Phone(environment) as phone:
+        phone.enable()
+        phone.connect_phone()
+        with phone.host_ws() as host, phone.phone_ws() as controller:
+            host.send_json({"type": "host_hello"})
+            _receive_until(controller, "welcome")
+            phone.toggle(host, False)
+            assert _receive_until(controller, "error")["code"] == "forbidden"
+            with pytest.raises(Exception):
+                for _ in range(5):
+                    controller.receive_json()
+        assert phone.client.get("/api/controller/session").status_code == 403
+
+
+def test_toggle_on_only_when_idle_but_off_always(environment: Any) -> None:
+    settings, states, objects = environment
+    service = TournamentService(settings, states, objects)
+    event = service.start(archive(), 24)
+    service.change(event["id"], lambda room, value: room.start_question())
+    with pytest.raises(HTTPException) as error:
+        service.change(event["id"], lambda room, value: execute(
+            room, value, SimpleNamespace(type="controller_toggle", enabled=True), None, True))
+    assert error.value.status_code == 409
+    value, _ = service.change(event["id"], lambda room, value: execute(
+        room, value, SimpleNamespace(type="controller_toggle", enabled=False), None, True))
+    assert value["controller_enabled"] is False
+
+
+def test_transaction_rechecks_qualification(environment: Any) -> None:
+    """接続の寿命や監視ループに頼らず、トランザクションの中で資格を確かめる。"""
+    from app.cloud.service import execute_controller
+    settings, states, objects = environment
+    service = TournamentService(settings, states, objects)
+    event = service.start(archive(), 24)
+
+    def prepare(room: Any, value: Any) -> None:
+        value["controller_enabled"] = True
+        value["controller_epoch"] = 2
+        room.start_question()
+        room.join("one", None)
+        room.buzz("p_1", room.round_id)
+    service.change(event["id"], prepare)
+    judge = SimpleNamespace(type="judge", round_id=1, correct=True)
+
+    for enabled, epoch in ((True, 1), (False, 2)):
+        def tamper(room: Any, value: Any) -> None:
+            value["controller_enabled"] = enabled
+        service.change(event["id"], tamper)
+        before = service.read()
+        with pytest.raises(HTTPException) as error:
+            service.change(event["id"], lambda room, value: execute_controller(room, value, judge, epoch))
+        assert error.value.status_code == 403
+        assert service.read() == before
+
+    service.change(event["id"], lambda room, value: value.update(controller_enabled=True))
+    value, result = service.change(event["id"], lambda room, v: execute_controller(room, v, judge, 2))
+    assert result.accepted and value["room"]["phase"] == "result"
+    with pytest.raises(HTTPException):
+        service.change(event["id"], lambda room, v: execute_controller(
+            room, v, SimpleNamespace(type="check", round_id=1), 2))
+
+
+def test_controller_session_rejects_when_expired_or_off(environment: Any) -> None:
+    with Phone(environment) as phone:
+        phone.enable()
+        phone.connect_phone()
+        document = phone.states.read("current")
+        document["controller_enabled"] = False
+        phone.states.values["current"] = document
+        assert phone.client.get("/api/controller/session").status_code == 403
+        document["controller_enabled"] = True
+        document["expires_at"] = 1
+        phone.states.values["current"] = document
+        assert phone.client.get("/api/controller/session").status_code in (401, 410)
