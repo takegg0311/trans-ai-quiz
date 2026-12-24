@@ -1,10 +1,11 @@
 /**
  * AI の回答の投影表示。
  *
- * **正解より早く、AI が押した直後（buzzed）から出す。** 正解ではないので
- * 投影を見ている参加者が読んでも得をせず、AI が押した時点でそのラウンドの
- * 解答権は確定している（ダブルチャンスは無い）。
- * どの phase で出すかはサーバが決めるため、ここでは受け取った内容を出す。
+ * **2 段で出す。** AI が押した buzzed の間は総合回答だけ（summaryOnly）。各モデルの
+ * 回答と予測した問題文は、正解を出す phase（check / timeUp / result）で出す。
+ * 継続できるので、全体を早く出すと AI が不正解のあと他の参加者の手がかりになる。
+ * どちらの段かは phase で決める（aiAnswerMode）。司会者のスマホには別の表示で、
+ * 押した時点から全体を出す。
  *
  * 採用された回答だけでなく各モデルの応答も出す。どう決まったかが
  * 分からないと合議の妥当性を確かめられない。
@@ -21,9 +22,11 @@ type Props = {
   answer: AiAnswer | null;
   /** 回答待ちか。押した直後からここに出すため、待機中も枠を見せる */
   pending: boolean;
+  /** 総合回答だけを出す（buzzed の間）。各モデルの回答と予測文は出さない */
+  summaryOnly?: boolean;
 };
 
-export function AiAnswerView({ answer, pending }: Props) {
+export function AiAnswerView({ answer, pending, summaryOnly = false }: Props) {
   if (answer === null) {
     // 押した直後、合議が固まるまでの間。枠を先に出しておくことで、
     // 「AI が押した → 考えている → 答えが出た」の流れが投影で追える
@@ -52,7 +55,7 @@ export function AiAnswerView({ answer, pending }: Props) {
         )}
       </p>
 
-      {answer.models.length > 0 && (
+      {!summaryOnly && answer.models.length > 0 && (
         <table className="ai-answer-models">
           <tbody>
             {answer.models.map((model) => {

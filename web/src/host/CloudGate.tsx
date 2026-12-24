@@ -1,6 +1,7 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import { cloudRequest, requireOk } from '../lib/cloud';
 import { App } from './App';
+import { ControllerPanel } from './ControllerPanel';
 
 /** ローカル版には従来のトークン画面を、クラウド版には開催入口を表示する。 */
 export function CloudGate() {
@@ -100,6 +101,9 @@ type SettingsProps = {
   /** 一周完了モーダルから開くための制御。省略時は内部の状態で開閉する。 */
   open?: boolean;
   onOpenChange?: (open: boolean) => void;
+  /** 司会者のスマホ操作が ON か。トグルは主催者の接続から controller_toggle で送る */
+  controllerEnabled?: boolean;
+  onControllerToggle?: (enabled: boolean) => void;
 };
 
 export function replaceBlockedReason(phase: string | undefined, paused: boolean | undefined): string | null {
@@ -110,7 +114,8 @@ export function replaceBlockedReason(phase: string | undefined, paused: boolean 
   return null;
 }
 
-export function TournamentSettings({ onEnded, phase, paused, open: openProp, onOpenChange }: SettingsProps) {
+export function TournamentSettings({ onEnded, phase, paused, open: openProp, onOpenChange,
+  controllerEnabled = false, onControllerToggle }: SettingsProps) {
   const [innerOpen, setInnerOpen] = useState(false);
   const open = openProp ?? innerOpen;
   const setOpen = (value: boolean) => { setInnerOpen(value); onOpenChange?.(value); };
@@ -162,6 +167,9 @@ export function TournamentSettings({ onEnded, phase, paused, open: openProp, onO
     {open && <div className="cloud-overlay"><section role="dialog" aria-modal="true" aria-labelledby="settings-title" className="cloud-dialog">
       <h2 id="settings-title">大会設定</h2>
       <p>終了日時：{expires === null ? '確認中…' : new Date(expires * 1000).toLocaleString()}</p>
+      {onControllerToggle && <ControllerPanel enabled={controllerEnabled}
+        canEnable={phase === undefined || phase === 'idle' || phase === 'result' || phase === 'timeUp'}
+        onToggle={onControllerToggle} />}
       <fieldset disabled={replacing}>
         <legend>問題データの差し替え</legend>
         <p>参加者・参加URL・開催期限は変わりません。出題の進行は初期化されます。</p>
