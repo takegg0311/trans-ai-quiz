@@ -298,8 +298,8 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
                                 player_id=target.id,
                                 correct=message.correct,
                             )
-                            for websocket in list(manager.hosts):
-                                await manager.send(websocket, judged)
+                            for host_socket in list(manager.hosts):
+                                await manager.send(host_socket, judged)
                         await manager.broadcast_state(room)
 
                 case "release":

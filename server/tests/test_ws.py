@@ -711,6 +711,24 @@ class TestJudged:
                 if message["type"] == "room_state" and message["phase"] == "reading":
                     break
 
+    def test_出題者接続が_2_本あっても判定した接続のまま動く(self, client: TestClient) -> None:
+        from contextlib import ExitStack
+
+        with ExitStack() as stack:
+            host, _player, round_id, player_id = self._setup(client, stack)
+            other = stack.enter_context(client.websocket_connect("/ws"))
+            other.send_json({"type": "host_hello", "host_token": HOST_TOKEN})
+            receive_until(other, "welcome")
+            host.send_json({"type": "judge", "round_id": round_id, "correct": True})
+            # 両方の出題者接続に judged が届く
+            assert receive_until(host, "judged")["player_id"] == player_id
+            assert receive_until(other, "judged")["player_id"] == player_id
+            receive_until(host, "room_state", where=lambda m: m["phase"] == "result")
+            # 判定した接続から送った操作を、その接続のハンドラが読み続けている
+            host.send_json({"type": "next"})
+            receive_until(host, "room_state", where=lambda m: m["phase"] == "idle")
+            receive_until(other, "room_state", where=lambda m: m["phase"] == "idle")
+
     def test_人間が押した後の_ai_buzz_は拒否される(self, client: TestClient) -> None:
         from contextlib import ExitStack
 
