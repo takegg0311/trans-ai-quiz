@@ -15,7 +15,7 @@ import { ControllerView } from './ControllerView';
 
 type Gate = 'checking' | 'ok' | 'invalid';
 
-const INVALID_MESSAGE = '大会設定の QR から接続し直してください。';
+const INVALID_MESSAGE = '投影の「スマホ操作」から QR を出し直して接続してください。';
 
 export function ControllerApp() {
   const [gate, setGate] = useState<Gate>('checking');
