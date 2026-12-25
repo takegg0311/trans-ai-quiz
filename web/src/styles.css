@@ -756,14 +756,6 @@ body {
 }
 .controller-buttons .control { min-height: 3.5rem; font-size: 1.2rem; }
 
-/* ---- 投影: スマホ操作中の状態表示と、大会設定のスマホ操作欄 ---- */
-.controller-status {
-  display: flex;
-  flex-direction: column;
-  gap: .25rem;
-  padding: .5rem 1rem;
-  border: 1px solid #30363d;
-  border-radius: .5rem;
-}
+/* ---- 大会設定のスマホ操作欄 ---- */
 .controller-panel { margin: .75rem 0; }
 .controller-panel .join-panel-qr { display: block; margin: .5rem auto; max-width: 100%; }

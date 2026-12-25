@@ -34,17 +34,18 @@ describe('HostFooter', () => {
   });
 
   it.each(['idle', 'reading', 'readingEnded', 'buzzed', 'check', 'timeUp', 'result'] as const)(
-    'ON の間（%s）は進行ボタンを出さず状態表示にする', (phase) => {
+    'ON の間（%s）は進行ボタンも状態表示も出さない', (phase) => {
       render(<HostFooter {...base} controllerEnabled phase={phase} />);
       expect(names()).toEqual([]);
-      expect(screen.getByRole('status').textContent).toContain('スマホで操作中');
+      expect(screen.queryByRole('status')).toBeNull();
+      expect(screen.queryByText(/スマホで操作中/)).toBeNull();
     },
   );
 
-  it('ON で paused でも再開ボタンを出さない', () => {
+  it('ON で paused でも再開ボタンも状態表示も出さない', () => {
     render(<HostFooter {...base} controllerEnabled paused />);
     expect(names()).toEqual([]);
-    expect(screen.getByRole('status').textContent).toContain('再開待ち');
+    expect(screen.queryByRole('status')).toBeNull();
   });
 
   it('音声を有効にするボタンは、必要なときだけ出す', () => {
