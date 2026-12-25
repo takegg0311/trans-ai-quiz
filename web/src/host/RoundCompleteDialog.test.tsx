@@ -51,4 +51,13 @@ describe('一周完了モーダル', () => {
     rerender(<RoundCompleteDialog {...base} roundId={5} />);
     expect(dialog()).not.toBeNull();
   });
+  it('スマホ操作が ON の間は二周目を始めるボタンを出さない（差し替えと閉じるは残す）', () => {
+    render(<RoundCompleteDialog {...base} controllerEnabled />);
+    const names = screen.getAllByRole('button').map((b) => b.textContent);
+    expect(names).toEqual(['新しい問題データに差し替える', '閉じる']);
+  });
+  it('OFF では二周目を始めるボタンを出す', () => {
+    render(<RoundCompleteDialog {...base} />);
+    expect(screen.getByRole('button', { name: '同じ問題で二周目を始める' })).toBeTruthy();
+  });
 });

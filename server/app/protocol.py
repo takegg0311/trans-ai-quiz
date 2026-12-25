@@ -71,11 +71,12 @@ class AiModelAnswerView(BaseModel):
 
 
 class AiAnswerView(BaseModel):
-    """AI の回答。正解と同じ phase でのみ投影へ出す。
+    """AI の回答。投影へは 2 段で出す。
 
-    合議が固まった時点ではなく、出題者が check を押して正解が出るのと
-    同じタイミングで見せる。投影を全員で見ながら進行するため、
-    「正解はこれです。AI の回答はこれでした」と見せる間が要る。
+    AI が回答権を持つ buzzed の間は総合回答（answer）だけ。各モデルの回答と
+    予測した問題文を含む全体は、正解を出す phase（check / timeUp / result）で出す。
+    不正解でも問題を続けられるため、全体を早く出すと、他の参加者が各モデルの
+    回答を手がかりにできてしまう。司会者のスマホには、押した時点から全体を送る。
     """
 
     #: 合議で採用された回答。全モデルが失敗した場合は None
@@ -234,12 +235,26 @@ class ReleaseMessage(BaseModel):
     round_id: int
 
 
+class ContinueReadingMessage(BaseModel):
+    """不正解の後の「再開」。読み上げと早押しの受付を再開する。"""
+
+    type: Literal["continue_reading"] = "continue_reading"
+    round_id: int
+
+
 class NextMessage(BaseModel):
     type: Literal["next"] = "next"
 
 
 class AiToggleMessage(BaseModel):
     type: Literal["ai_toggle"] = "ai_toggle"
+    enabled: bool
+
+
+class ControllerToggleMessage(BaseModel):
+    """司会者のスマホ操作の ON/OFF。主催者の接続だけが送れる（クラウド版）。"""
+
+    type: Literal["controller_toggle"] = "controller_toggle"
     enabled: bool
 
 
@@ -266,9 +281,11 @@ ClientMessage = Annotated[
     | CheckMessage
     | JudgeMessage
     | ReleaseMessage
+    | ContinueReadingMessage
     | NextMessage
     | ResumeMessage
     | AiToggleMessage
+    | ControllerToggleMessage
     | AiContextMessage,
     Field(discriminator="type"),
 ]
@@ -282,7 +299,7 @@ class WelcomeMessage(BaseModel):
     player_id: str
     # localStorage に保存し、次回の join に載せてもらう
     token: str
-    role: Literal["player", "host"]
+    role: Literal["player", "host", "controller"]
 
 
 class RoomStateMessage(BaseModel):
@@ -294,14 +311,18 @@ class RoomStateMessage(BaseModel):
     # 回答者へは None にして送る
     question: QuestionView | None = None
     judgement: JudgementView | None = None
-    # AI の回答。正解と同じ phase でのみ載せる（ANSWER_VISIBLE_PHASES）。
-    # 早い phase で載せると、投影を見ている参加者が AI の答えを読んで
-    # そのまま答えられてしまう。
+    # AI の回答。出題者接続（投影）には 2 段で載せる: AI が回答権を持つ buzzed の
+    # 間は総合回答（answer）だけ、正解を出す phase（ANSWER_VISIBLE_PHASES）で全体。
+    # 早く全体を出すと、AI が不正解で継続した後に、他の参加者が各モデルの回答を
+    # 手がかりにできてしまう。回答者には送らない。
     ai_answer: AiAnswerView | None = None
     # この一巡で未出題の問題数と全問数。出題者が残りを把握するために使う。
     # 正解の手がかりにはならないので回答者にも送るが、表示するのは出題者画面だけ。
     remaining_questions: int = 0
     total_questions: int = 0
+    # 不正解で継続した後、司会者の「再開」を待っている。reading / readingEnded の
+    # ままだが、読み上げは止まり、早押しも受け付けない。投影もスマホもこれを見る
+    awaiting_resume: bool = False
 
 
 class BuzzAcceptedMessage(BaseModel):
@@ -311,6 +332,18 @@ class BuzzAcceptedMessage(BaseModel):
     round_id: int
     player_id: str
     name: str
+
+
+class JudgedMessage(BaseModel):
+    """判定が受理された。出題者接続にだけ送り、正誤の SE を鳴らすのに使う。
+
+    room_state より先に送る。判定の対象になる回答者（buzzed）が居たときだけ。
+    """
+
+    type: Literal["judged"] = "judged"
+    round_id: int
+    player_id: str
+    correct: bool
 
 
 class BuzzRejectedMessage(BaseModel):
@@ -330,5 +363,6 @@ ServerMessage = (
     | RoomStateMessage
     | BuzzAcceptedMessage
     | BuzzRejectedMessage
+    | JudgedMessage
     | ErrorMessage
 )

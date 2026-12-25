@@ -576,3 +576,57 @@ describe('stop', () => {
     expect(judge).not.toHaveBeenCalled();
   });
 });
+
+describe('resume', () => {
+  it('人間の回答権が外れて読み上げが再開したら、判定を再開する', async () => {
+    const judge = vi.spyOn(judgeApi, 'judge').mockResolvedValue(HOLD);
+    const { hook } = await mount('q1');
+
+    act(() => {
+      hook.result.current.stop();
+    });
+    await act(async () => {
+      hook.result.current.feed(TEXT, 40, 'q1');
+    });
+    expect(judge).not.toHaveBeenCalled();
+
+    act(() => {
+      hook.result.current.resume();
+    });
+    await act(async () => {
+      hook.result.current.feed(TEXT, 41, 'q1');
+    });
+    expect(judge).toHaveBeenCalledTimes(1);
+  });
+
+  it('AI が押したラウンドでは、再開しても押し直さない', async () => {
+    const judge = vi.spyOn(judgeApi, 'judge').mockResolvedValue(HOLD);
+    const { hook } = await mount('q1');
+
+    act(() => {
+      hook.result.current.markOwnPress();
+      hook.result.current.stop();
+      hook.result.current.resume();
+    });
+    await act(async () => {
+      hook.result.current.feed(TEXT, 40, 'q1');
+    });
+
+    expect(judge).not.toHaveBeenCalled();
+  });
+
+  it('次のラウンドでは、AI が押した記録も捨てる', async () => {
+    const judge = vi.spyOn(judgeApi, 'judge').mockResolvedValue(HOLD);
+    const { hook } = await mount('q1');
+
+    act(() => {
+      hook.result.current.markOwnPress();
+      hook.result.current.reset();
+    });
+    await act(async () => {
+      hook.result.current.feed(TEXT, 40, 'q1');
+    });
+
+    expect(judge).toHaveBeenCalledTimes(1);
+  });
+});

@@ -745,3 +745,387 @@ def test_stale_document_with_deleted_object_returns_404(environment: Any) -> Non
         app.state.service._questions = {}
         for path in ("/api/questions", "/api/room", "/quiz_data/csvonly/0-csvonly.wav"):
             assert client.get(path).status_code == 404
+
+
+def test_snapshot_keeps_continuation_flags_and_reads_old_documents(environment: Any) -> None:
+    from app.cloud.snapshot import dump_room
+    settings, states, objects = environment
+    service = TournamentService(settings, states, objects)
+    event = service.start(archive(), 24)
+
+    def play(room: Any, value: Any) -> None:
+        room.join("one", None)
+        room.start_question()
+        room.reading_ended(room.round_id)
+        room.buzz("p_1", room.round_id)
+        room.judge(room.round_id, False)
+
+    value, _ = service.change(event["id"], play)
+    saved = value["room"]
+    # 人間が押して不正解。AI は押していないので ai_pressed は立たず、再開待ちが保存される
+    assert (saved["reading_done"], saved["ai_pressed"], saved["ai_buzzed"], saved["awaiting_resume"]) == (
+        True, False, False, True)
+    questions = service.questions(value)
+    restored = load_room(saved, questions)
+    assert restored.phase == "readingEnded" and restored.awaiting_resume is True
+    ai = restored.join_ai("AI")
+    assert restored.buzz(ai.id, restored.round_id).reason == "wrong_phase"
+    restored.continue_reading(restored.round_id)
+    assert restored.buzz(ai.id, restored.round_id).accepted is True
+    # AI が押したラウンドは、スナップショットから復元しても押し直せない
+    pressed = load_room({**saved, "ai_pressed": True, "awaiting_resume": False}, questions)
+    ai = pressed.join_ai("AI")
+    assert pressed.buzz(ai.id, pressed.round_id).accepted is False
+    # キーの無い既存ドキュメントは False として読む。旧 buzzed_once は ai_buzzed から引き継ぐ
+    keys = ("reading_done", "ai_buzzed", "ai_pressed", "awaiting_resume")
+    legacy = {k: v for k, v in saved.items() if k not in keys}
+    old = load_room({**legacy, "buzzed_once": True}, questions)
+    assert (old.reading_done, old.ai_buzzed, old.ai_pressed, old.awaiting_resume) == (False, False, False, False)
+    assert dump_room(old)["ai_pressed"] is False
+    old_ai = load_room({**legacy, "ai_buzzed": True}, questions)
+    assert old_ai.ai_pressed is True
+
+
+def test_cloud_judged_goes_to_host_only_before_room_state(environment: Any) -> None:
+    settings, states, objects = environment
+    app = create_app(settings, states, objects)
+    headers = {"Origin": settings.public_url, "X-Quiz-Request": "1"}
+    with TestClient(app, base_url=settings.public_url) as client:
+        client.post("/api/session", json={"password": "password"}, headers=headers)
+        client.post("/api/tournament", content=archive(), headers=headers)
+        query = client.get("/api/room").json()["join_url"].split("?", 1)[1]
+        origin = {"origin": settings.public_url}
+        with client.websocket_connect("wss://quiz.example/ws?role=host", headers=origin) as host, \
+                client.websocket_connect("wss://quiz.example/ws?" + query, headers=origin) as player:
+            host.send_json({"type": "host_hello"})
+            _receive_until(host, "welcome")
+            player.send_json({"type": "join", "name": "一人目"})
+            _receive_until(player, "welcome")
+            host.send_json({"type": "start_question"})
+            round_id = 0
+            while round_id < 1:
+                round_id = _receive_until(host, "room_state")["round_id"]
+            player.send_json({"type": "buzz", "round_id": round_id})
+            _receive_until(host, "buzz_accepted")
+            host.send_json({"type": "judge", "round_id": round_id, "correct": False})
+            seen = []
+            while True:
+                message = host.receive_json()
+                seen.append(message["type"])
+                if message["type"] == "room_state" and message["phase"] == "reading" and "judged" in seen:
+                    break
+                assert len(seen) < 30
+            assert seen.index("judged") < len(seen) - 1
+            # 回答者には judged を送らない（continuing の room_state まで読み切って確かめる）
+            player_types = []
+            while True:
+                message = player.receive_json()
+                player_types.append(message["type"])
+                if message["type"] == "room_state" and message["phase"] == "reading" \
+                        and message["players"][0]["locked_out"]:
+                    break
+                assert len(player_types) < 30
+            assert "judged" not in player_types
+
+
+def test_cloud_rejected_judge_does_not_send_judged(environment: Any) -> None:
+    settings, states, objects = environment
+    app = create_app(settings, states, objects)
+    headers = {"Origin": settings.public_url, "X-Quiz-Request": "1"}
+    with TestClient(app, base_url=settings.public_url) as client:
+        client.post("/api/session", json={"password": "password"}, headers=headers)
+        client.post("/api/tournament", content=archive(), headers=headers)
+        query = client.get("/api/room").json()["join_url"].split("?", 1)[1]
+        origin = {"origin": settings.public_url}
+        with client.websocket_connect("wss://quiz.example/ws?role=host", headers=origin) as host, \
+                client.websocket_connect("wss://quiz.example/ws?" + query, headers=origin) as player:
+            host.send_json({"type": "host_hello"})
+            _receive_until(host, "welcome")
+            player.send_json({"type": "join", "name": "一人目"})
+            _receive_until(player, "welcome")
+            host.send_json({"type": "start_question"})
+            round_id = 0
+            while round_id < 1:
+                round_id = _receive_until(host, "room_state")["round_id"]
+            player.send_json({"type": "buzz", "round_id": round_id})
+            _receive_until(host, "buzz_accepted")
+            host.send_json({"type": "judge", "round_id": round_id, "correct": True})
+            _receive_until(host, "judged")
+            while _receive_until(host, "room_state")["phase"] != "result":
+                pass
+            # result の後の二度押し（phase が違うので拒否される）には judged を送らない
+            host.send_json({"type": "judge", "round_id": round_id, "correct": True})
+            host.send_json({"type": "next"})
+            seen = []
+            while True:
+                message = host.receive_json()
+                seen.append(message["type"])
+                if message["type"] == "room_state" and message["phase"] == "idle":
+                    break
+                assert len(seen) < 30
+            assert "judged" not in seen
+
+
+# ---------------------------------------------------------------- スマホ操作
+
+
+class Phone:
+    """ホストと司会者スマホを 1 つの TestClient で扱う（Cookie は名前が別なので共存できる）。"""
+
+    def __init__(self, environment: Any) -> None:
+        self.settings, self.states, self.objects = environment
+        self.app = create_app(self.settings, self.states, self.objects)
+        self.headers = {"Origin": self.settings.public_url, "X-Quiz-Request": "1"}
+        self.origin = {"origin": self.settings.public_url}
+
+    def __enter__(self) -> "Phone":
+        self.client = TestClient(self.app, base_url=self.settings.public_url)
+        self.client.__enter__()
+        self.client.post("/api/session", json={"password": "password"}, headers=self.headers)
+        self.client.post("/api/tournament", content=archive(), headers=self.headers)
+        return self
+
+    def __exit__(self, *args: Any) -> None:
+        self.client.__exit__(*args)
+
+    def host_ws(self) -> Any:
+        return self.client.websocket_connect("wss://quiz.example/ws?role=host", headers=self.origin)
+
+    def phone_ws(self) -> Any:
+        return self.client.websocket_connect("wss://quiz.example/ws?role=controller", headers=self.origin)
+
+    def toggle(self, host: Any, enabled: bool) -> None:
+        host.send_json({"type": "controller_toggle", "enabled": enabled})
+
+    def pairing_token(self) -> str:
+        response = self.client.post("/api/controller/pairing", headers=self.headers)
+        assert response.status_code == 200, response.text
+        return response.json()["url"].split("pair=")[1]
+
+    def pair(self, token: str) -> Any:
+        return self.client.post("/api/controller/session", json={"token": token}, headers=self.headers)
+
+    def enable(self) -> None:
+        with self.host_ws() as host:
+            host.send_json({"type": "host_hello"})
+            _receive_until(host, "welcome")
+            self.toggle(host, True)
+            while not _receive_until(host, "room_state").get("controller_enabled"):
+                pass
+
+    def connect_phone(self) -> str:
+        """ペアリングして Cookie を返す。"""
+        response = self.pair(self.pairing_token())
+        assert response.status_code == 200, response.text
+        return self.client.cookies.get("quiz_controller")
+
+
+def test_pairing_token_is_single_use_and_expires(environment: Any) -> None:
+    with Phone(environment) as phone:
+        # OFF の間は発行できない
+        assert phone.client.post("/api/controller/pairing", headers=phone.headers).status_code == 409
+        phone.enable()
+        token = phone.pairing_token()
+        stored = phone.states.read("current")["controller_pairing"]
+        assert token not in json.dumps(stored)  # ハッシュと失効時刻だけを保存する
+        assert phone.pair(token).status_code == 200
+        assert phone.pair(token).status_code == 403  # 使用後
+        assert phone.pair("wrong").status_code == 403
+        # 失効後
+        token = phone.pairing_token()
+        document = phone.states.read("current")
+        document["controller_pairing"]["expires_at"] = 0
+        phone.states.values["current"] = document
+        assert phone.pair(token).status_code == 403
+
+
+def test_pairing_rejected_while_off_and_after_off(environment: Any) -> None:
+    with Phone(environment) as phone:
+        phone.enable()
+        token = phone.pairing_token()
+        with phone.host_ws() as host:
+            host.send_json({"type": "host_hello"})
+            _receive_until(host, "welcome")
+            phone.toggle(host, False)
+            while _receive_until(host, "room_state").get("controller_enabled"):
+                pass
+        assert phone.states.read("current")["controller_pairing"] is None
+        assert phone.pair(token).status_code == 403
+
+
+def test_second_phone_replaces_first(environment: Any) -> None:
+    with Phone(environment) as phone:
+        phone.enable()
+        first_cookie = phone.connect_phone()
+        assert phone.client.get("/api/controller/session").status_code == 200
+        with phone.phone_ws() as first:
+            _receive_until(first, "room_state")
+            second_cookie = phone.connect_phone()
+            assert second_cookie != first_cookie
+            # 前の端末の接続は閉じられる
+            error = _receive_until(first, "error")
+            assert error["code"] == "forbidden"
+        phone.client.cookies.set("quiz_controller", first_cookie)
+        assert phone.client.get("/api/controller/session").status_code == 403
+        phone.client.cookies.set("quiz_controller", second_cookie)
+        assert phone.client.get("/api/controller/session").status_code == 200
+
+
+def test_controller_cookie_is_not_a_host_cookie(environment: Any) -> None:
+    with Phone(environment) as phone:
+        phone.enable()
+        cookie = phone.connect_phone()
+        phone.client.cookies.delete("quiz_host")
+        phone.client.cookies.set("quiz_host", cookie)
+        assert phone.client.get("/api/room").status_code == 401
+        assert phone.client.get("/api/controller/session").status_code == 200
+
+
+def test_legacy_host_cookie_without_scope_still_works(environment: Any) -> None:
+    from app.cloud.auth import session as host_session
+    from app.controller import sign
+    settings = environment[0]
+    legacy = sign(settings.session_secret, {"event": "x", "exp": 9e12})
+    request = SimpleNamespace(cookies={"quiz_host": legacy})
+    assert host_session(request, settings)["event"] == "x"  # type: ignore[arg-type]
+
+
+def test_controller_sees_answers_but_projector_does_not(environment: Any) -> None:
+    with Phone(environment) as phone:
+        phone.enable()
+        phone.connect_phone()
+        with phone.host_ws() as host, phone.phone_ws() as controller:
+            host.send_json({"type": "host_hello"})
+            _receive_until(host, "welcome")
+            _receive_until(controller, "welcome")
+            controller.send_json({"type": "start_question"})
+            state = _receive_until(controller, "room_state")
+            while state["phase"] != "reading":
+                state = _receive_until(controller, "room_state")
+            assert state["question"]["answers"] is not None
+            assert state["controller_enabled"] is True
+            projector = _receive_until(host, "room_state")
+            while projector["phase"] != "reading":
+                projector = _receive_until(host, "room_state")
+            assert projector["question"]["answers"] is None
+            assert projector["controller_enabled"] is True
+
+
+def test_controller_cannot_send_non_progress_operations(environment: Any) -> None:
+    with Phone(environment) as phone:
+        phone.enable()
+        phone.connect_phone()
+        with phone.phone_ws() as controller:
+            _receive_until(controller, "welcome")
+            for kind in ({"type": "ai_buzz", "round_id": 1}, {"type": "check", "round_id": 1},
+                         {"type": "controller_toggle", "enabled": False}, {"type": "ai_toggle", "enabled": True},
+                         {"type": "host_hello"}):
+                controller.send_json(kind)
+                assert _receive_until(controller, "error")["code"] == "forbidden"
+        assert phone.states.read("current")["controller_enabled"] is True
+
+
+def test_turning_off_closes_controller_connection(environment: Any) -> None:
+    with Phone(environment) as phone:
+        phone.enable()
+        phone.connect_phone()
+        with phone.host_ws() as host, phone.phone_ws() as controller:
+            host.send_json({"type": "host_hello"})
+            _receive_until(controller, "welcome")
+            phone.toggle(host, False)
+            assert _receive_until(controller, "error")["code"] == "forbidden"
+            with pytest.raises(Exception):
+                for _ in range(5):
+                    controller.receive_json()
+        assert phone.client.get("/api/controller/session").status_code == 403
+
+
+def test_toggle_on_only_when_idle_but_off_always(environment: Any) -> None:
+    settings, states, objects = environment
+    service = TournamentService(settings, states, objects)
+    event = service.start(archive(), 24)
+    service.change(event["id"], lambda room, value: room.start_question())
+    with pytest.raises(HTTPException) as error:
+        service.change(event["id"], lambda room, value: execute(
+            room, value, SimpleNamespace(type="controller_toggle", enabled=True), None, True))
+    assert error.value.status_code == 409
+    value, _ = service.change(event["id"], lambda room, value: execute(
+        room, value, SimpleNamespace(type="controller_toggle", enabled=False), None, True))
+    assert value["controller_enabled"] is False
+
+
+def test_transaction_rechecks_qualification(environment: Any) -> None:
+    """接続の寿命や監視ループに頼らず、トランザクションの中で資格を確かめる。"""
+    from app.cloud.service import execute_controller
+    settings, states, objects = environment
+    service = TournamentService(settings, states, objects)
+    event = service.start(archive(), 24)
+
+    def prepare(room: Any, value: Any) -> None:
+        value["controller_enabled"] = True
+        value["controller_epoch"] = 2
+        room.start_question()
+        room.join("one", None)
+        room.buzz("p_1", room.round_id)
+    service.change(event["id"], prepare)
+    judge = SimpleNamespace(type="judge", round_id=1, correct=True)
+
+    for enabled, epoch in ((True, 1), (False, 2)):
+        def tamper(room: Any, value: Any) -> None:
+            value["controller_enabled"] = enabled
+        service.change(event["id"], tamper)
+        before = service.read()
+        with pytest.raises(HTTPException) as error:
+            service.change(event["id"], lambda room, value: execute_controller(room, value, judge, epoch))
+        assert error.value.status_code == 403
+        assert service.read() == before
+
+    service.change(event["id"], lambda room, value: value.update(controller_enabled=True))
+    value, result = service.change(event["id"], lambda room, v: execute_controller(room, v, judge, 2))
+    assert result.accepted and value["room"]["phase"] == "result"
+    with pytest.raises(HTTPException):
+        service.change(event["id"], lambda room, v: execute_controller(
+            room, v, SimpleNamespace(type="check", round_id=1), 2))
+
+
+def test_phone_continues_reading_after_wrong_answer(environment: Any) -> None:
+    """不正解の後は再開待ち。スマホの continue_reading で再開し、早押しが通る。"""
+    from app.cloud.service import execute_controller
+    settings, states, objects = environment
+    service = TournamentService(settings, states, objects)
+    event = service.start(archive(), 24)
+
+    def prepare(room: Any, value: Any) -> None:
+        value["controller_enabled"] = True
+        value["controller_epoch"] = 1
+        room.join("one", None)
+        room.join("two", None)
+        room.start_question()
+        room.buzz("p_1", room.round_id)
+    service.change(event["id"], prepare)
+    judge = SimpleNamespace(type="judge", round_id=1, correct=False)
+    value, result = service.change(event["id"], lambda room, v: execute_controller(room, v, judge, 1))
+    assert result.accepted and value["room"]["awaiting_resume"] is True
+    # 保存されたスナップショットから復元しても待っている（インスタンスが替わっても失われない）
+    restored = load_room(value["room"], service.questions(value))
+    assert restored.buzz("p_2", restored.round_id).reason == "wrong_phase"
+
+    resume = SimpleNamespace(type="continue_reading", round_id=1)
+    value, accepted = service.change(event["id"], lambda room, v: execute_controller(room, v, resume, 1))
+    assert accepted is True and value["room"]["awaiting_resume"] is False
+    restored = load_room(value["room"], service.questions(value))
+    assert restored.buzz("p_2", restored.round_id).accepted is True
+
+
+def test_controller_session_rejects_when_expired_or_off(environment: Any) -> None:
+    with Phone(environment) as phone:
+        phone.enable()
+        phone.connect_phone()
+        document = phone.states.read("current")
+        document["controller_enabled"] = False
+        phone.states.values["current"] = document
+        assert phone.client.get("/api/controller/session").status_code == 403
+        document["controller_enabled"] = True
+        document["expires_at"] = 1
+        phone.states.values["current"] = document
+        assert phone.client.get("/api/controller/session").status_code in (401, 410)

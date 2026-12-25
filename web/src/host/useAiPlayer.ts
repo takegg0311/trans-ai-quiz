@@ -114,8 +114,14 @@ export function useAiPlayer({ send, roundId, questionId }: Props) {
   const inFlightRef = useRef(false);
   /** 直近で送信した文字数。変化したときだけ送る */
   const lastSentRef = useRef(-1);
-  /** このラウンドで既に押したか */
+  /** このラウンドで、もう判定しない（AI が押した、または人間が押して止めた） */
   const pressedRef = useRef(false);
+  /**
+   * このラウンドで AI の押下が受理されたか。AI は一度押したラウンドで押し直さない
+   * （不正解でも、解除されても）。サーバも同じ規則で拒否する（Room.ai_pressed）。
+   * 人間に押されて止めただけなら立たない
+   */
+  const ownPressRef = useRef(false);
   /**
    * ai_buzz を送って受理を待っている押下。受理されたら answer で回答を始める。
    * 人間が先に押して弾かれた場合は、受理が来ないまま reset で捨てる
@@ -180,6 +186,7 @@ export function useAiPlayer({ send, roundId, questionId }: Props) {
     inFlightRef.current = false;
     lastSentRef.current = -1;
     pressedRef.current = false;
+    ownPressRef.current = false;
     awaitingRef.current = null;
     setLastJudgement(null);
   }, []);
@@ -187,6 +194,23 @@ export function useAiPlayer({ send, roundId, questionId }: Props) {
   /** 人間が先に押した場合など、これ以上判定しない */
   const stop = useCallback(() => {
     pressedRef.current = true;
+  }, []);
+
+  /** AI の押下が受理された。このラウンドでは、以後 AI は押し直さない */
+  const markOwnPress = useCallback(() => {
+    ownPressRef.current = true;
+    pressedRef.current = true;
+  }, []);
+
+  /**
+   * 人間の回答権が外れて読み上げが再開した。判定を再開する。
+   *
+   * 人間の不正解で継続したとき（司会者の「再開」の後）と、人間の回答権を解除して
+   * 続けるときに呼ぶ。AI が押したラウンドでは何もしない。
+   */
+  const resume = useCallback(() => {
+    if (ownPressRef.current) return;
+    pressedRef.current = false;
   }, []);
 
   /**
@@ -336,6 +360,8 @@ export function useAiPlayer({ send, roundId, questionId }: Props) {
     retryAnswer: (round: number, questionId: string, readText: string) => runAnswer(readText, round, questionId),
     reset,
     stop,
+    resume,
+    markOwnPress,
     refresh,
   };
 }

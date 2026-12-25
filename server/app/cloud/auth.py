@@ -1,39 +1,52 @@
-"""署名付き HttpOnly セッション。開始前の認証は10分、大会中は開催期限まで。"""
+"""署名付き HttpOnly セッション。開始前の認証は10分、大会中は開催期限まで。
+
+主催者 Cookie（quiz_host）と司会者スマホ Cookie（quiz_controller）は同じ署名鍵で
+署名する。署名と検証は controller.py にあり、ここでは scope を見て取り違えを防ぐ。
+"""
 from __future__ import annotations
 
-import base64
-import hashlib
-import hmac
-import json
-import time
 from typing import Any
 
 from fastapi import HTTPException, Request, WebSocket
 
+from ..controller import SCOPE_CONTROLLER, SCOPE_HOST, sign, unsign
 from .service import Settings
 
 COOKIE = "quiz_host"
+CONTROLLER_COOKIE = "quiz_controller"
 
 
 def issue(settings: Settings, event_id: str, expires_at: float) -> str:
-    payload = base64.urlsafe_b64encode(json.dumps({"event": event_id, "exp": expires_at}).encode()).decode()
-    signature = hmac.new(settings.session_secret.encode(), payload.encode(), hashlib.sha256).hexdigest()
-    return f"{payload}.{signature}"
+    return sign(settings.session_secret, {"event": event_id, "exp": expires_at, "scope": SCOPE_HOST})
+
+
+def issue_controller(settings: Settings, event_id: str, epoch: int, expires_at: float) -> str:
+    return sign(settings.session_secret, {"event": event_id, "exp": expires_at,
+                                          "scope": SCOPE_CONTROLLER, "epoch": epoch})
 
 
 def session(connection: Request | WebSocket, settings: Settings, now: float | None = None) -> dict[str, Any]:
     token = connection.cookies.get(COOKIE, "")
     try:
-        payload, signature = token.split(".")
-        expected = hmac.new(settings.session_secret.encode(), payload.encode(), hashlib.sha256).hexdigest()
-        if not hmac.compare_digest(signature, expected):
-            raise ValueError
-        value = json.loads(base64.urlsafe_b64decode(payload))
-        if value["exp"] <= (time.time() if now is None else now):
-            raise ValueError
+        value = unsign(settings.session_secret, token, now)
+        # scope の無い既存の Cookie は host とみなす。host 以外（スマホ用）は主催者として通さない
+        if value.get("scope", SCOPE_HOST) != SCOPE_HOST:
+            raise ValueError("scope が違います。")
         return value
-    except (ValueError, KeyError, TypeError):
+    except ValueError:
         raise HTTPException(401, "主催者認証が必要です。") from None
+
+
+def controller_session(connection: Request | WebSocket, settings: Settings,
+                       now: float | None = None) -> dict[str, Any]:
+    token = connection.cookies.get(CONTROLLER_COOKIE, "")
+    try:
+        value = unsign(settings.session_secret, token, now)
+        if value.get("scope") != SCOPE_CONTROLLER or not isinstance(value.get("epoch"), int):
+            raise ValueError("scope が違います。")
+        return value
+    except ValueError:
+        raise HTTPException(401, "スマホの接続が必要です。") from None
 
 
 def check_origin(connection: Request | WebSocket, settings: Settings) -> None:

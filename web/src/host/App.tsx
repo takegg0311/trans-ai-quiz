@@ -12,7 +12,9 @@ import { AiAnswerView } from './AiAnswerView';
 import { AiPanel } from './AiPanel';
 import { useAiPlayer } from './useAiPlayer';
 import type { ClientMessage, RoomStateMessage, ServerMessage } from '../protocol';
-import { Controls } from './Controls';
+import { aiAnswerMode } from './aiAnswerMode';
+import { decideReadingReturn } from './readingResume';
+import { HostFooter } from './HostFooter';
 import { JoinPanel } from './JoinPanel';
 import { PlayerList } from './PlayerList';
 import { QuestionView } from './QuestionView';
@@ -34,6 +36,18 @@ export function App({ cloud = false, onEnded = () => {} }: { cloud?: boolean; on
   const [currentTime, setCurrentTime] = useState(0);
   /** 早押し・読み切りで確定した表示文字数。null なら再生位置に追従する */
   const [frozenLength, setFrozenLength] = useState<number | null>(null);
+  /**
+   * 不正解の SE（wrong）が鳴っている間 true。鳴り終わってから問題音声を再開する
+   * （出題時に set の後で読み上げを始めるのと同じ）。judged を伴わずに reading へ
+   * 戻った場合（解除、再接続で取りこぼした場合）は待たない。
+   */
+  const [seWaiting, setSeWaiting] = useState(false);
+  /** 投影 PC がまだ操作されていない。自動再生が拒否されうる */
+  const [activated, setActivated] = useState(
+    () => (navigator as Navigator & { userActivation?: { hasBeenActive: boolean } }).userActivation?.hasBeenActive ?? false,
+  );
+  /** このページで再生を始めた（始めようとした）ラウンド。buzzed の間に読み込んだ場合の復旧に使う */
+  const playedRoundRef = useRef<number | null>(null);
 
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const frameRef = useRef<number | null>(null);
@@ -129,6 +143,8 @@ export function App({ cloud = false, onEnded = () => {} }: { cloud?: boolean; on
   const aiAnswerRef = useRef<(round: number, questionId: string, readText: string) => void>(
     () => {},
   );
+  /** AI の押下が受理されたことの記録（このラウンドでは AI は押し直さない） */
+  const aiOwnPressRef = useRef<() => void>(() => {});
   /** 参加者一覧。buzz_accepted が AI のものかを見分けるため、最新値を ref に持つ */
   const sendMessageRef = useRef<(message: ClientMessage) => void>(() => {});
   const playersRef = useRef<RoomStateMessage['players']>([]);
@@ -141,7 +157,9 @@ export function App({ cloud = false, onEnded = () => {} }: { cloud?: boolean; on
     (message: ServerMessage) => {
       switch (message.type) {
         case 'room_state':
-          if (message.paused || message.buzzed !== null) {
+          // 不正解の後の再開待ちも止める。投影を再読み込みしたときに、待ち状態の
+          // 問題を先頭から再生し始めないため
+          if (message.paused || message.buzzed !== null || message.awaiting_resume === true) {
             freeze();
             aiStopRef.current();
           }
@@ -164,9 +182,20 @@ export function App({ cloud = false, onEnded = () => {} }: { cloud?: boolean; on
           const isAi = playersRef.current.some(
             (player) => player.id === message.player_id && player.is_ai,
           );
+          if (isAi) aiOwnPressRef.current();
           if (isAi && frozen !== null) {
             if (cloud) sendMessageRef.current({ type: 'ai_context', round_id: message.round_id, read_text: frozen.text });
             aiAnswerRef.current(message.round_id, frozen.questionId, frozen.text);
+          }
+          break;
+        }
+
+        case 'judged': {
+          // 正誤の SE は、スマホからの判定でも投影で鳴らすため、サーバの判定で鳴らす
+          const finished = playJingle(message.correct ? 'correct' : 'wrong');
+          if (!message.correct) {
+            setSeWaiting(true);
+            void finished.then(() => setSeWaiting(false));
           }
           break;
         }
@@ -188,6 +217,11 @@ export function App({ cloud = false, onEnded = () => {} }: { cloud?: boolean; on
 
   sendMessageRef.current = send;
   const paused = state?.paused === true;
+  /** 不正解の後、司会者の「再開」を待っている */
+  const awaitingResume = state?.awaiting_resume === true;
+  const awaitingResumeRef = useRef(awaitingResume);
+  awaitingResumeRef.current = awaitingResume;
+  const controllerEnabled = state?.controller_enabled === true;
   const phase = state?.phase ?? 'idle';
   const roundId = state?.round_id ?? 0;
 
@@ -205,8 +239,10 @@ export function App({ cloud = false, onEnded = () => {} }: { cloud?: boolean; on
   const buzzedIsAi =
     state?.buzzed != null &&
     state.players.some((player) => player.id === state.buzzed?.player_id && player.is_ai);
+  const aiMode = aiAnswerMode({ phase, buzzedIsAi, hasAnswer: state?.ai_answer != null });
   aiStopRef.current = ai.stop;
   aiAnswerRef.current = ai.answer;
+  aiOwnPressRef.current = ai.markOwnPress;
 
   /** AI の参加を切り替える。参加させる側だけサーバへ登録を送る */
   const handleToggleAi = useCallback(
@@ -221,9 +257,16 @@ export function App({ cloud = false, onEnded = () => {} }: { cloud?: boolean; on
   );
 
   // 新しい問題が読み込まれたら、ジングルを鳴らしてから読み上げを始める
+  const frozenLengthRef = useRef(frozenLength);
+  frozenLengthRef.current = frozenLength;
+
   const questionId = question?.id ?? null;
   useEffect(() => {
     if (question === null || phase !== 'reading' || paused) return;
+    // 不正解の後の再開待ちで読み込んだ（再読み込み・再接続）場合は始めない。
+    // 再開の effect が、司会者の「再開」の後に先頭から再生する。
+    // ref で見る: 依存に入れると、再開のたびに出題と同じ処理が走ってしまう
+    if (awaitingResumeRef.current) return;
 
     const silent = question.audioUrl === null;
     const audio = audioRef.current;
@@ -232,6 +275,9 @@ export function App({ cloud = false, onEnded = () => {} }: { cloud?: boolean; on
     if (!silent && audio === null) return;
 
     let cancelled = false;
+    // 再生を始めた記録。ジングルの完了を待たずに残す。reading に戻ったときの
+    // 復旧（readingResume）が、この effect と二重に再生を始めないようにするため
+    playedRoundRef.current = roundId;
 
     // 前問で確定した表示文字数はここで捨てる。ジングルの再生完了を待ってから
     // 捨てると、その間ずっと前問の文字数で固定されたままになり、
@@ -239,6 +285,11 @@ export function App({ cloud = false, onEnded = () => {} }: { cloud?: boolean; on
     if (audio !== null) audio.currentTime = 0;
     setCurrentTime(0);
     setFrozenLength(null);
+    // 再開の effect は同じコミットで、この次に走る。state の更新はまだ反映されて
+    // いないので、前問の停止位置を ref でも捨てておく。残っていると
+    // 「止めた位置から再開」と解釈し、ジングルの間に問題音声を鳴らし始めて、
+    // ジングルの後で先頭へ巻き戻してしまう
+    frozenLengthRef.current = null;
     frozenRef.current = false;
     silentClockRef.current = { startedAt: null, elapsed: 0 };
 
@@ -324,30 +375,112 @@ export function App({ cloud = false, onEnded = () => {} }: { cloud?: boolean; on
     pauseSilentClock,
   ]);
 
-  /** お手つき解除で reading へ戻ったら、続きから再生する */
+  /**
+   * reading / readingEnded へ戻ったときの処理（解除・不正解からの継続・再接続）。
+   * 何をするかは decideReadingReturn で決める。
+   *
+   * frozenLength は依存に含めない。読み切った直後（reading_ended の送信から
+   * readingEnded に変わるまで）にも固定されるので、含めると終わった音声を
+   * 再生し直してしまう。
+   */
   useEffect(() => {
-    if (phase !== 'reading' || paused) return;
-    if (frozenLength === null) return;
-
     const loaded = questionRef.current;
-    if (loaded !== null && loaded.audioUrl === null) {
-      // 時計を先に動かしてから frozenLength を外す。順序が逆だと、
-      // 追跡が再開するまでの 1 フレーム、currentTime が前問の値
-      // （出題時に 0 へ戻したまま）で描画され、表示が一瞬巻き戻る。
-      resumeSilentClock();
-      setCurrentTime(currentPosition());
-      setFrozenLength(null);
-      return;
-    }
+    if (loaded === null || state?.question?.id !== loaded.id) return;
 
+    const fullLength = [...loaded.text].length;
+    const action = decideReadingReturn({
+      phase,
+      paused,
+      awaitingResume,
+      waitingForSe: seWaiting,
+      playedOnThisPage: playedRoundRef.current === roundId,
+      frozen: frozenLengthRef.current !== null,
+      fullyShown: frozenLengthRef.current !== null && frozenLengthRef.current >= fullLength,
+    });
+    const silent = loaded.audioUrl === null;
     const audio = audioRef.current;
-    if (audio === null || audio.paused === false) return;
 
-    setFrozenLength(null);
-    void audio.play().catch(() => undefined);
-    // 解除のときだけ動かしたいので frozenLength は依存に含めない
+    switch (action) {
+      case 'show-full':
+        setFrozenLength(fullLength);
+        break;
+
+      case 'start-over':
+        // このページで一度も再生していない問題。ジングルは鳴らさず先頭から
+        if (!silent && audio === null) break;
+        playedRoundRef.current = roundId;
+        frozenRef.current = false;
+        frozenLengthRef.current = null;
+        setFrozenLength(null);
+        setCurrentTime(0);
+        silentClockRef.current = { startedAt: null, elapsed: 0 };
+        if (silent) {
+          startSilentClock();
+        } else if (audio !== null) {
+          audio.currentTime = 0;
+          void audio.play().catch((reason: unknown) => {
+            console.warn('[host] 問題音声を再生できませんでした', reason);
+          });
+        }
+        break;
+
+      case 'resume':
+        if (silent) {
+          // 時計を先に動かしてから frozenLength を外す。順序が逆だと、
+          // 追跡が再開するまでの 1 フレーム、currentTime が前問の値
+          // （出題時に 0 へ戻したまま）で描画され、表示が一瞬巻き戻る。
+          resumeSilentClock();
+          setCurrentTime(currentPosition());
+          setFrozenLength(null);
+        } else if (audio !== null && audio.paused && !audio.ended) {
+          setFrozenLength(null);
+          frozenRef.current = false;
+          void audio.play().catch(() => undefined);
+        }
+        break;
+
+      case 'wait-resume':
+      case 'wait-se':
+      case 'none':
+        break;
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [phase, paused, roundId, resumeSilentClock, currentPosition]);
+  }, [phase, paused, roundId, awaitingResume, seWaiting, question?.id, state?.question?.id, resumeSilentClock, startSilentClock, currentPosition]);
+
+  /**
+   * 人間の回答権が外れて読み上げが再開したら、AI も判定を再開する。
+   * 不正解の後は「再開」を押し、SE が終わってから。解除（release）はすぐ。
+   * AI が押したラウンドでは再開しない（useAiPlayer が見る）。
+   */
+  useEffect(() => {
+    if (paused || awaitingResume || seWaiting) return;
+    if (phase === 'reading' || phase === 'readingEnded') ai.resume();
+    // ai は毎回作り直される。必要なのは安定した resume だけ
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [phase, paused, awaitingResume, seWaiting, ai.resume]);
+
+  /** 音声を有効にする。reading で問題音声が鳴っていなければ再生する */
+  const handleUnlockAudio = useCallback(() => {
+    setActivated(true);
+    const audio = audioRef.current;
+    if (phase !== 'reading' || paused || seWaiting || awaitingResume) return;
+    if (audio === null || !audio.paused || audio.ended) return;
+    void audio.play().catch((reason: unknown) => {
+      console.warn('[host] 問題音声を再生できませんでした', reason);
+    });
+  }, [phase, paused, seWaiting, awaitingResume]);
+
+  // 操作されたら「音声を有効にする」を引っ込める
+  useEffect(() => {
+    if (activated) return;
+    const handle = () => setActivated(true);
+    window.addEventListener('pointerdown', handle, { once: true });
+    window.addEventListener('keydown', handle, { once: true });
+    return () => {
+      window.removeEventListener('pointerdown', handle);
+      window.removeEventListener('keydown', handle);
+    };
+  }, [activated]);
 
   /** 押されないまま読み切った */
   const handleAudioEnded = useCallback(() => {
@@ -372,8 +505,8 @@ export function App({ cloud = false, onEnded = () => {} }: { cloud?: boolean; on
 
   const handleJudge = useCallback(
     (correct: boolean) => {
+      // SE はここでは鳴らさない。サーバからの judged を受けて鳴らす
       send({ type: 'judge', round_id: roundId, correct });
-      void playJingle(correct ? 'correct' : 'wrong');
     },
     [roundId, send],
   );
@@ -510,20 +643,23 @@ export function App({ cloud = false, onEnded = () => {} }: { cloud?: boolean; on
           judgement={state?.judgement ?? null}
         />
 
-        {/* 正解と同じ phase でのみサーバが載せてくる */}
-        {/* AI が押していれば、合議が固まる前から枠を出す。
-            正解より早く出してよい理由は room.py の AI_ANSWER_VISIBLE_PHASES を参照 */}
-        {buzzedIsAi && (
+        {/* AI の回答は 2 段で出す（aiAnswerMode）。AI が押した buzzed の間は総合回答だけ、
+            各モデルの回答は正解を出す phase で。サーバも同じ規則で絞って送ってくる。
+            AI が回答権を持っていれば、合議が固まる前から枠を出す */}
+        {aiMode.show && (
           <AiAnswerView
             answer={state?.ai_answer ?? null}
             pending={state?.ai_answer == null}
+            summaryOnly={!aiMode.full}
           />
         )}
       </section>
 
       <aside className="host-side">
         {cloud && <TournamentSettings onEnded={onEnded} phase={state?.phase} paused={state?.paused}
-          open={settingsOpen} onOpenChange={setSettingsOpen} />}
+          open={settingsOpen} onOpenChange={setSettingsOpen}
+          controllerEnabled={controllerEnabled}
+          onControllerToggle={enabled => send({ type: 'controller_toggle', enabled })} />}
         <JoinPanel />
         <PlayerList players={state?.players ?? []} buzzedId={state?.buzzed?.player_id ?? null} />
 
@@ -537,29 +673,36 @@ export function App({ cloud = false, onEnded = () => {} }: { cloud?: boolean; on
         />
       </aside>
 
-      <footer className="host-controls">
-        {paused ? <button className="control primary" disabled={status !== 'open'} onClick={() => send({ type: 'resume' })}>復元した大会を再開する</button> : <Controls
-          phase={phase}
-          connected={status === 'open'}
-          onStart={handleStart}
-          onTimeUp={handleTimeUp}
-          onCheck={handleCheck}
-          onJudge={handleJudge}
-          onRelease={handleRelease}
-          onNext={handleNext}
-        />}
-        {cloud && !paused && buzzedIsAi && state?.ai_answer == null && state?.ai_read_text &&
-          <button className="control" disabled={ai.answerPending || status !== 'open'} onClick={() => {
-            if (question) ai.retryAnswer(roundId, question.id, state.ai_read_text ?? '');
-          }}>AI回答を再実行</button>}
-        {error !== null && <p className="host-error">{error}</p>}
-      </footer>
+      <HostFooter
+        phase={phase}
+        paused={paused}
+        connected={status === 'open'}
+        controllerEnabled={controllerEnabled}
+        awaitingResume={awaitingResume}
+        onContinue={() => send({ type: 'continue_reading', round_id: roundId })}
+        needsAudioUnlock={controllerEnabled && !activated}
+        showAiRetry={cloud && buzzedIsAi && state?.ai_answer == null && Boolean(state?.ai_read_text)}
+        aiRetryDisabled={ai.answerPending || status !== 'open'}
+        error={error}
+        onUnlockAudio={handleUnlockAudio}
+        onAiRetry={() => {
+          if (question) ai.retryAnswer(roundId, question.id, state?.ai_read_text ?? '');
+        }}
+        onResume={() => send({ type: 'resume' })}
+        onStart={handleStart}
+        onTimeUp={handleTimeUp}
+        onCheck={handleCheck}
+        onJudge={handleJudge}
+        onRelease={handleRelease}
+        onNext={handleNext}
+      />
 
       {state !== null && (
         <RoundCompleteDialog
           phase={state.phase} paused={state.paused ?? false}
           remaining={state.remaining_questions} total={state.total_questions}
           roundId={state.round_id} cloud={cloud} suppressed={settingsOpen}
+          controllerEnabled={controllerEnabled}
           onRestart={handleStart} onReplace={() => setSettingsOpen(true)}
         />
       )}

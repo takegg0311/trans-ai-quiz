@@ -12,6 +12,13 @@ from typing import Any, TypeVar
 
 from fastapi import HTTPException
 
+from ..controller import (
+    is_allowed_operation,
+    is_qualified,
+    new_pairing_token,
+    pairing_record,
+    verify_pairing,
+)
 from ..protocol import AiAnswerView
 from ..quiz import Question
 from ..room import BuzzResult, Room
@@ -50,6 +57,16 @@ class Settings:
 
 class SetNotLoaded(Exception):
     """トランザクション内で、読んだドキュメントの問題セットがキャッシュに無いことを知らせる。"""
+
+
+@dataclass(frozen=True)
+class JudgeResult:
+    """judge の結果。judged の送信先と回答者を、呼び出し側へ返す。"""
+
+    accepted: bool
+    # 呼び出した時点で判定の対象になった回答者。居なければ None
+    player_id: str | None = None
+    correct: bool = False
 
 
 @dataclass(frozen=True)
@@ -115,6 +132,8 @@ class TournamentService:
                          "version": (old or {}).get("version", 0) + 1,
                          "room": dump_room(Room(questions)), "paused": False,
                          "ai_enabled": False, "ai_context": "",
+                         "controller_enabled": False, "controller_epoch": 0,
+                         "controller_pairing": None,
                          "owner": self.owner, "lease_until": now + LEASE_SECONDS}
                 return value, value
             result = self.states.update("current", create)
@@ -207,6 +226,39 @@ class TournamentService:
                 continue
         # HTTPException 以外にして、WebSocket 側の既存の except Exception に拾わせる。
         raise RuntimeError("問題セットの切り替えに追従できませんでした。")
+
+    def issue_pairing(self, event_id: str) -> tuple[str, float]:
+        """スマホ接続用の使い捨てトークンを発行する。ドキュメントにはハッシュと失効時刻だけを残す。
+
+        発行しただけでは controller_epoch を上げない。新しい端末がつながるまで、
+        今の端末を切らないため。
+        """
+        token = new_pairing_token()
+        record = pairing_record(token, self.clock())
+
+        def issue(room: Room, value: Document) -> None:
+            if not value.get("controller_enabled"):
+                raise HTTPException(409, "スマホ操作が OFF です。")
+            value["controller_pairing"] = record
+        self.change(event_id, issue)
+        return token, record["expires_at"]
+
+    def pair_controller(self, event_id: str, token: str) -> tuple[int, float]:
+        """トークンをスマホ用 Cookie の資格（epoch と期限）に引き換える。
+
+        トークンは使った時点で無効にする。接続できるスマホは常に 1 台なので、
+        成功のたびに controller_epoch を +1 し、前の端末を締め出す。
+        """
+        def pair(room: Room, value: Document) -> tuple[int, float]:
+            if not value.get("controller_enabled"):
+                raise HTTPException(403, "スマホ操作が OFF です。")
+            if not verify_pairing(value.get("controller_pairing"), token, self.clock()):
+                raise HTTPException(403, "接続用の QR が無効です。大会設定から発行し直してください。")
+            value["controller_pairing"] = None
+            value["controller_epoch"] = value.get("controller_epoch", 0) + 1
+            return value["controller_epoch"], value["expires_at"]
+        _, result = self.change(event_id, pair)
+        return result
 
     def _take_over(self, value: Document, *, force: bool = False) -> None:
         now = self.clock()
@@ -303,6 +355,19 @@ def execute(room: Room, value: Document, message: Any, player_id: str | None, is
                 and room.question and room.question.text.startswith(message.read_text)):
             value["ai_context"] = message.read_text
         return None
+    if kind == "controller_toggle":
+        if message.enabled:
+            if room.phase not in ("idle", "result", "timeUp"):
+                raise HTTPException(409, "現在の問題を終了してから ON にしてください。")
+            value["controller_enabled"] = True
+        else:
+            # OFF はいつでも受け付ける（スマホが使えなくなったときの戻し口）。
+            # epoch を上げて既存の Cookie を無効にし、ペアリング中のトークンも捨てる
+            if value.get("controller_enabled"):
+                value["controller_epoch"] = value.get("controller_epoch", 0) + 1
+            value["controller_enabled"] = False
+            value["controller_pairing"] = None
+        return None
     if kind == "resume":
         value["paused"] = False
         return None
@@ -329,12 +394,31 @@ def execute(room: Room, value: Document, message: Any, player_id: str | None, is
         value["ai_context"] = ""
         if room.start_question(message.question_id) is None:
             raise HTTPException(422, "出題できる問題がありません。")
-    elif kind in ("reading_ended", "time_up", "check", "release"):
+    elif kind in ("reading_ended", "time_up", "check", "release", "continue_reading"):
         return getattr(room, kind)(message.round_id)
     elif kind == "judge":
-        return room.judge(message.round_id, message.correct)
+        # 継続すると buzzed が空になるので、判定の対象は呼ぶ前に控える
+        target = room.buzzed
+        accepted = room.judge(message.round_id, message.correct)
+        if accepted and room.phase in ("reading", "readingEnded"):
+            # 継続: 再開後の AI の文脈を持ち越さない
+            value["ai_context"] = ""
+        return JudgeResult(accepted, target.id if target else None, message.correct)
     elif kind == "next":
         if room.phase not in ("result", "timeUp"):
             raise HTTPException(409, "現在の問題を終了してください。")
         value["ai_context"] = ""
         room.next_question()
+
+
+def execute_controller(room: Room, value: Document, message: Any, epoch: int) -> Any:
+    """スマホからの操作。トランザクションの中で資格を確かめてから execute へ渡す。
+
+    OFF を処理したプロセスとスマホが繋がっているプロセスが違っても、
+    接続の寿命や監視ループの間隔に頼らずすり抜けを止める。
+    """
+    if not is_qualified(value, epoch):
+        raise HTTPException(403, "スマホの接続が無効です。大会設定の QR から接続し直してください。")
+    if not is_allowed_operation(message.type):
+        raise HTTPException(403, "この操作はスマホからは行えません。")
+    return execute(room, value, message, None, True)

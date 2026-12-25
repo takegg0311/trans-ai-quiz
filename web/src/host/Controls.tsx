@@ -10,6 +10,9 @@ import type { Phase } from '../protocol';
 type Props = {
   phase: Phase;
   connected: boolean;
+  /** 不正解の後の再開待ち。司会者の「再開」を押すまで読み上げも早押しも止まっている */
+  awaitingResume?: boolean;
+  onContinue?: () => void;
   onStart: () => void;
   onTimeUp: () => void;
   onCheck: () => void;
@@ -21,6 +24,8 @@ type Props = {
 export function Controls({
   phase,
   connected,
+  awaitingResume = false,
+  onContinue,
   onStart,
   onTimeUp,
   onCheck,
@@ -41,13 +46,29 @@ export function Controls({
       );
 
     case 'reading':
+      if (awaitingResume) {
+        return (
+          <div className="control-row">
+            <p className="control-hint">不正解です。再開すると読み上げを続けます</p>
+            <button type="button" className="control primary" onClick={onContinue}>
+              再開
+            </button>
+          </div>
+        );
+      }
       return <p className="control-hint">読み上げ中…（早押しを待っています）</p>;
 
     case 'readingEnded':
       // 読み切っても締め切らない。考えてから押す間を残す
       return (
         <div className="control-row">
-          <p className="control-hint">読み切りました（まだ押せます）</p>
+          {awaitingResume ? (
+            <button type="button" className="control primary" onClick={onContinue}>
+              再開
+            </button>
+          ) : (
+            <p className="control-hint">読み切りました（まだ押せます）</p>
+          )}
           <button type="button" className="control primary" onClick={onTimeUp}>
             タイムアップ
           </button>

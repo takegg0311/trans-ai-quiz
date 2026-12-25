@@ -1,6 +1,7 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import { cloudRequest, requireOk } from '../lib/cloud';
 import { App } from './App';
+import { ControllerPanel } from './ControllerPanel';
 
 /** ローカル版には従来のトークン画面を、クラウド版には開催入口を表示する。 */
 export function CloudGate() {
@@ -100,6 +101,9 @@ type SettingsProps = {
   /** 一周完了モーダルから開くための制御。省略時は内部の状態で開閉する。 */
   open?: boolean;
   onOpenChange?: (open: boolean) => void;
+  /** 司会者のスマホ操作が ON か。トグルは主催者の接続から controller_toggle で送る */
+  controllerEnabled?: boolean;
+  onControllerToggle?: (enabled: boolean) => void;
 };
 
 export function replaceBlockedReason(phase: string | undefined, paused: boolean | undefined): string | null {
@@ -110,7 +114,8 @@ export function replaceBlockedReason(phase: string | undefined, paused: boolean 
   return null;
 }
 
-export function TournamentSettings({ onEnded, phase, paused, open: openProp, onOpenChange }: SettingsProps) {
+export function TournamentSettings({ onEnded, phase, paused, open: openProp, onOpenChange,
+  controllerEnabled = false, onControllerToggle }: SettingsProps) {
   const [innerOpen, setInnerOpen] = useState(false);
   const open = openProp ?? innerOpen;
   const setOpen = (value: boolean) => { setInnerOpen(value); onOpenChange?.(value); };
@@ -159,9 +164,13 @@ export function TournamentSettings({ onEnded, phase, paused, open: openProp, onO
   };
   return <>
     <button className="control" onClick={() => setOpen(true)}>大会設定</button>
-    {open && <div className="cloud-overlay"><section role="dialog" aria-modal="true" aria-labelledby="settings-title" className="cloud-dialog">
+    {open && <div className="cloud-overlay"><section role="dialog" aria-modal="true" aria-labelledby="settings-title" className="cloud-dialog cloud-dialog-settings">
       <h2 id="settings-title">大会設定</h2>
       <p>終了日時：{expires === null ? '確認中…' : new Date(expires * 1000).toLocaleString()}</p>
+      <div className="settings-body">
+      {onControllerToggle && <ControllerPanel enabled={controllerEnabled}
+        canEnable={phase === undefined || phase === 'idle' || phase === 'result' || phase === 'timeUp'}
+        onToggle={onControllerToggle} />}
       <fieldset disabled={replacing}>
         <legend>問題データの差し替え</legend>
         <p>参加者・参加URL・開催期限は変わりません。出題の進行は初期化されます。</p>
@@ -175,11 +184,14 @@ export function TournamentSettings({ onEnded, phase, paused, open: openProp, onO
         {replaceError && <p role="alert" className="host-error">{replaceError}</p>}
         {replaced !== null && <p role="status">問題を差し替えました（{replaced}問）。</p>}
       </fieldset>
+      </div>
+      <div className="settings-footer">
       <p>終了すると、すべての参加者の接続が無効になります。</p>
       {error && <p role="alert">{error}</p>}
       {confirm ? <button disabled={busy} className="control wrong" onClick={() => void end()}>{busy ? '終了中…' : '大会を終了する（確定）'}</button>
         : <button className="control wrong" onClick={() => setConfirm(true)}>大会を終了…</button>}
       <button disabled={busy} className="control" onClick={() => { setOpen(false); setConfirm(false); }}>閉じる</button>
+      </div>
     </section></div>}
   </>;
 }
