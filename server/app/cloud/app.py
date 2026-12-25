@@ -443,7 +443,7 @@ def create_app(settings: Settings, states: IStateStore, objects: IObjectStore) -
                             else:
                                 await manager.send(socket, BuzzRejectedMessage(round_id=message.round_id,
                                     reason=result.reason or "wrong_phase"))
-                        elif message.type == "judge" and result.player_id is not None:
+                        elif message.type == "judge" and result.accepted and result.player_id is not None:
                             # SE は出題者接続にだけ送り、room_state より先に届ける
                             judged = JudgedMessage(round_id=message.round_id, player_id=result.player_id,
                                                    correct=result.correct)

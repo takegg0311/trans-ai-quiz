@@ -817,6 +817,44 @@ def test_cloud_judged_goes_to_host_only_before_room_state(environment: Any) -> N
             assert "judged" not in player_types
 
 
+def test_cloud_rejected_judge_does_not_send_judged(environment: Any) -> None:
+    settings, states, objects = environment
+    app = create_app(settings, states, objects)
+    headers = {"Origin": settings.public_url, "X-Quiz-Request": "1"}
+    with TestClient(app, base_url=settings.public_url) as client:
+        client.post("/api/session", json={"password": "password"}, headers=headers)
+        client.post("/api/tournament", content=archive(), headers=headers)
+        query = client.get("/api/room").json()["join_url"].split("?", 1)[1]
+        origin = {"origin": settings.public_url}
+        with client.websocket_connect("wss://quiz.example/ws?role=host", headers=origin) as host, \
+                client.websocket_connect("wss://quiz.example/ws?" + query, headers=origin) as player:
+            host.send_json({"type": "host_hello"})
+            _receive_until(host, "welcome")
+            player.send_json({"type": "join", "name": "一人目"})
+            _receive_until(player, "welcome")
+            host.send_json({"type": "start_question"})
+            round_id = 0
+            while round_id < 1:
+                round_id = _receive_until(host, "room_state")["round_id"]
+            player.send_json({"type": "buzz", "round_id": round_id})
+            _receive_until(host, "buzz_accepted")
+            host.send_json({"type": "judge", "round_id": round_id, "correct": True})
+            _receive_until(host, "judged")
+            while _receive_until(host, "room_state")["phase"] != "result":
+                pass
+            # result の後の二度押し（phase が違うので拒否される）には judged を送らない
+            host.send_json({"type": "judge", "round_id": round_id, "correct": True})
+            host.send_json({"type": "next"})
+            seen = []
+            while True:
+                message = host.receive_json()
+                seen.append(message["type"])
+                if message["type"] == "room_state" and message["phase"] == "idle":
+                    break
+                assert len(seen) < 30
+            assert "judged" not in seen
+
+
 # ---------------------------------------------------------------- スマホ操作
 
 
