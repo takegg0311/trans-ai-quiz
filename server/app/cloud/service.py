@@ -394,7 +394,7 @@ def execute(room: Room, value: Document, message: Any, player_id: str | None, is
         value["ai_context"] = ""
         if room.start_question(message.question_id) is None:
             raise HTTPException(422, "出題できる問題がありません。")
-    elif kind in ("reading_ended", "time_up", "check", "release"):
+    elif kind in ("reading_ended", "time_up", "check", "release", "continue_reading"):
         return getattr(room, kind)(message.round_id)
     elif kind == "judge":
         # 継続すると buzzed が空になるので、判定の対象は呼ぶ前に控える

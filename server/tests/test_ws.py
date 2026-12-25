@@ -729,14 +729,21 @@ class TestJudged:
             receive_until(host, "room_state", where=lambda m: m["phase"] == "idle")
             receive_until(other, "room_state", where=lambda m: m["phase"] == "idle")
 
-    def test_人間が押した後の_ai_buzz_は拒否される(self, client: TestClient) -> None:
+    def test_再開待ちの間は_ai_buzz_を拒否し_再開後は通る(self, client: TestClient) -> None:
         from contextlib import ExitStack
 
         with ExitStack() as stack:
             host, _player, round_id, _ = self._setup(client, stack)
             host.send_json({"type": "ai_join", "name": "AI"})
             host.send_json({"type": "judge", "round_id": round_id, "correct": False})
-            receive_until(host, "room_state", where=lambda m: m["phase"] == "reading")
+            state = receive_until(host, "room_state", where=lambda m: m["phase"] == "reading")
+            assert state["awaiting_resume"] is True
+            # 再開を待つ間は、AI も押せない
             host.send_json({"type": "ai_buzz", "round_id": round_id})
-            rejected = receive_until(host, "buzz_rejected")
-            assert rejected["reason"] == "locked_out"
+            assert receive_until(host, "buzz_rejected")["reason"] == "wrong_phase"
+            # 再開すれば、人間の不正解の後でも AI は判定を再開して押せる
+            host.send_json({"type": "continue_reading", "round_id": round_id})
+            state = receive_until(host, "room_state", where=lambda m: m["phase"] == "reading")
+            assert state["awaiting_resume"] is False
+            host.send_json({"type": "ai_buzz", "round_id": round_id})
+            receive_until(host, "buzz_accepted")

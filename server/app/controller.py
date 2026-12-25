@@ -29,7 +29,7 @@ from .room import Room
 # スマホから送ってよい操作。進行に限り、AI の操作・チェック・主催者の
 # 操作（大会の終了や ZIP の差し替えを含む）は送れない。
 CONTROLLER_OPERATIONS: frozenset[str] = frozenset(
-    {"start_question", "time_up", "judge", "release", "next", "resume"}
+    {"start_question", "time_up", "judge", "release", "continue_reading", "next", "resume"}
 )
 
 # ペアリングトークンの有効期間（秒）

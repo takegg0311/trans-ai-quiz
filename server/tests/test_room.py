@@ -629,6 +629,7 @@ class TestJudgeFromBuzzed:
         second = started_room.join("次郎", None).id
         _buzz(started_room, first)
         started_room.judge(started_room.round_id, correct=False)
+        started_room.continue_reading(started_room.round_id)
 
         assert started_room.buzz(first, started_room.round_id).reason == "locked_out"
         assert started_room.buzz(second, started_room.round_id).accepted is True
@@ -661,33 +662,144 @@ class TestJudgeFromBuzzed:
         assert started_room.reading_done is False
 
 
-class TestBuzzedOnce:
-    def test_人間が押した後は_ai_の_buzz_を拒否する(self, started_room: Room) -> None:
+class TestAwaitingResume:
+    """不正解で継続した後は、司会者の「再開」まで読み上げも早押しも待つ。"""
+
+    def _wrong(self, room: Room) -> str:
+        player_id = next(iter(room.players))
+        _buzz(room, player_id)
+        room.judge(room.round_id, correct=False)
+        return player_id
+
+    def test_不正解の継続で待ち状態になり_状態通知に載る(self, started_room: Room) -> None:
+        self._wrong(started_room)
+
+        assert started_room.phase == "reading" and started_room.awaiting_resume is True
+        assert started_room.to_state_message(for_host=True).awaiting_resume is True
+        assert started_room.to_state_message(for_host=False).awaiting_resume is True
+
+    def test_待っている間は早押しを受け付けない(self, started_room: Room) -> None:
+        second = started_room.join("次郎", None).id
+        self._wrong(started_room)
+
+        result = started_room.buzz(second, started_room.round_id)
+
+        assert result.accepted is False and result.reason == "wrong_phase"
+
+    def test_読み切り後の継続でも待つ(self, started_room: Room) -> None:
+        second = started_room.join("次郎", None).id
+        started_room.reading_ended(started_room.round_id)
+        self._wrong(started_room)
+
+        assert started_room.phase == "readingEnded" and started_room.awaiting_resume is True
+        assert started_room.buzz(second, started_room.round_id).reason == "wrong_phase"
+
+    def test_再開すると押せる_戻り先は変わらない(self, started_room: Room) -> None:
+        second = started_room.join("次郎", None).id
+        started_room.reading_ended(started_room.round_id)
+        self._wrong(started_room)
+
+        assert started_room.continue_reading(started_room.round_id) is True
+
+        assert started_room.awaiting_resume is False and started_room.phase == "readingEnded"
+        assert started_room.buzz(second, started_room.round_id).accepted is True
+
+    def test_待っていないとき_ラウンドが違うときの再開は拒否する(self, started_room: Room) -> None:
+        assert started_room.continue_reading(started_room.round_id) is False
+        self._wrong(started_room)
+        assert started_room.continue_reading(started_room.round_id + 1) is False
+        assert started_room.awaiting_resume is True
+
+    def test_release_は待たない(self, started_room: Room) -> None:
+        second = started_room.join("次郎", None).id
+        player_id = next(iter(started_room.players))
+        _buzz(started_room, player_id)
+
+        started_room.release(started_room.round_id)
+
+        assert started_room.awaiting_resume is False
+        assert started_room.buzz(second, started_room.round_id).accepted is True
+
+    def test_check_を経た不正解は待たない(self, started_room: Room) -> None:
+        player_id = next(iter(started_room.players))
+        _buzz(started_room, player_id)
+        started_room.check(started_room.round_id)
+        started_room.judge(started_room.round_id, correct=False)
+
+        assert started_room.phase == "result" and started_room.awaiting_resume is False
+
+    def test_タイムアップと次の出題と_next_で下りる(self, started_room: Room) -> None:
+        started_room.reading_ended(started_room.round_id)
+        self._wrong(started_room)
+        started_room.time_up(started_room.round_id)
+        assert started_room.awaiting_resume is False
+
+        started_room.phase = "result"
+        started_room.next_question()
+        started_room.start_question()
+        self._wrong(started_room)
+        started_room.start_question()
+        assert started_room.awaiting_resume is False
+        self._wrong(started_room)
+        started_room.phase = "result"
+        started_room.next_question()
+        assert started_room.awaiting_resume is False
+
+
+class TestAiPressed:
+    """AI は一度押したラウンドで押し直さない。人間の不正解・解除の後は判定を再開できる。"""
+
+    def test_人間の不正解の後_再開すれば_ai_も押せる(self, started_room: Room) -> None:
         human = next(iter(started_room.players))
         ai = started_room.join_ai("AI")
         _buzz(started_room, human)
         started_room.judge(started_room.round_id, correct=False)
+        assert started_room.buzz(ai.id, started_room.round_id).reason == "wrong_phase"
 
-        result = started_room.buzz(ai.id, started_room.round_id)
+        started_room.continue_reading(started_room.round_id)
 
-        assert result.accepted is False and result.reason == "locked_out"
+        assert started_room.buzz(ai.id, started_room.round_id).accepted is True
 
-    def test_release_では下りない(self, started_room: Room) -> None:
+    def test_人間の_release_の後も_ai_は押せる(self, started_room: Room) -> None:
         human = next(iter(started_room.players))
         ai = started_room.join_ai("AI")
         _buzz(started_room, human)
         started_room.release(started_room.round_id)
 
+        assert started_room.buzz(ai.id, started_room.round_id).accepted is True
+
+    def test_ai_が押して不正解なら押し直せない(self, started_room: Room) -> None:
+        ai = started_room.join_ai("AI")
+        _buzz(started_room, ai.id)
+        started_room.judge(started_room.round_id, correct=False)
+        started_room.continue_reading(started_room.round_id)
+
+        assert started_room.ai_pressed is True
         assert started_room.buzz(ai.id, started_room.round_id).accepted is False
 
-    def test_次の出題で下りる(self, started_room: Room) -> None:
-        human = next(iter(started_room.players))
+    def test_ai_を_release_しても押し直せない(self, started_room: Room) -> None:
         ai = started_room.join_ai("AI")
+        _buzz(started_room, ai.id)
+        started_room.release(started_room.round_id)
+
+        assert started_room.ai_buzzed is False and started_room.ai_pressed is True
+        result = started_room.buzz(ai.id, started_room.round_id)
+        assert result.accepted is False and result.reason == "locked_out"
+
+    def test_人間が押しただけでは_ai_pressed_は立たない(self, started_room: Room) -> None:
+        human = next(iter(started_room.players))
         _buzz(started_room, human)
+
+        assert started_room.ai_pressed is False
+
+    def test_次の出題で下りる(self, started_room: Room) -> None:
+        ai = started_room.join_ai("AI")
+        _buzz(started_room, ai.id)
         started_room.judge(started_room.round_id, correct=True)
         started_room.next_question()
         started_room.start_question()
 
+        assert started_room.ai_pressed is False
         assert started_room.buzz(ai.id, started_room.round_id).accepted is True
 
 
@@ -730,6 +842,7 @@ class TestAiAnswerExposure:
         _buzz(started_room, ai.id)
         started_room.set_ai_answer(started_room.round_id, _ai_answer())
         started_room.judge(started_room.round_id, correct=False)
+        started_room.continue_reading(started_room.round_id)
 
         assert started_room.ai_answer is not None
         assert started_room.to_state_message(for_host=True).ai_answer is None
@@ -752,6 +865,7 @@ class TestAiAnswerExposure:
         ai = started_room.join_ai("AI")
         _buzz(started_room, ai.id)
         started_room.judge(started_room.round_id, correct=False)
+        started_room.continue_reading(started_room.round_id)
         _buzz(started_room, human.id)
         started_room.release(started_room.round_id)
 

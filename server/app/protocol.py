@@ -235,6 +235,13 @@ class ReleaseMessage(BaseModel):
     round_id: int
 
 
+class ContinueReadingMessage(BaseModel):
+    """不正解の後の「再開」。読み上げと早押しの受付を再開する。"""
+
+    type: Literal["continue_reading"] = "continue_reading"
+    round_id: int
+
+
 class NextMessage(BaseModel):
     type: Literal["next"] = "next"
 
@@ -274,6 +281,7 @@ ClientMessage = Annotated[
     | CheckMessage
     | JudgeMessage
     | ReleaseMessage
+    | ContinueReadingMessage
     | NextMessage
     | ResumeMessage
     | AiToggleMessage
@@ -312,6 +320,9 @@ class RoomStateMessage(BaseModel):
     # 正解の手がかりにはならないので回答者にも送るが、表示するのは出題者画面だけ。
     remaining_questions: int = 0
     total_questions: int = 0
+    # 不正解で継続した後、司会者の「再開」を待っている。reading / readingEnded の
+    # ままだが、読み上げは止まり、早押しも受け付けない。投影もスマホもこれを見る
+    awaiting_resume: bool = False
 
 
 class BuzzAcceptedMessage(BaseModel):

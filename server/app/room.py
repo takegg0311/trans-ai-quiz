@@ -121,9 +121,17 @@ class Room:
     # このラウンドで AI が押し、判定の対象になったか。継続後に届く合議結果を
     # 受け取る条件になる。AI の回答権を release したときだけ下ろす。
     ai_buzzed: bool = False
-    # このラウンドで buzz が一度でも受理されたか。立っていれば AI の buzz を
-    # 拒否する（投影の再読み込みで AI が押し直すのを、サーバ側で止める）。
-    buzzed_once: bool = False
+    # このラウンドで AI が一度でも押したか（release しても下ろさない）。立っていれば
+    # AI の buzz を拒否する。AI は一度押したら押し直さない。投影を再読み込みしても
+    # すり抜けないよう、サーバ側でも止める。
+    # ai_buzzed との違い: ai_buzzed は「AI の回答（ai_answer）を受け取る・出す」条件で、
+    # AI を release すると下りる。ai_pressed は押し直しを許さないための記録で、下りない。
+    # 人間が押したかどうかは見ない（人間の不正解・解除の後は、AI も判定を再開して押せる）。
+    ai_pressed: bool = False
+    # 不正解で継続した後、司会者が「再開」を押すまで待っている。読み上げを再開する
+    # のも、早押しを受け付けるのも、再開してから（buzz の受付は _buzz_open に集約）。
+    # 解除（release）は押し間違いの取り消しなので待たない。
+    awaiting_resume: bool = False
 
     players: dict[str, Player] = field(default_factory=dict)
     # token -> player_id。再接続の名寄せに使う
@@ -271,7 +279,8 @@ class Room:
         # 前問の AI の回答を持ち越さない
         self.ai_answer = None
         self.ai_buzzed = False
-        self.buzzed_once = False
+        self.ai_pressed = False
+        self.awaiting_resume = False
         self.reading_done = False
 
         # ラウンドが変わればお手つきは解除する
@@ -309,7 +318,7 @@ class Room:
             return BuzzResult(accepted=False, reason="too_late")
 
         # 読み切った後（readingEnded）も受け付ける。締め切りは time_up。
-        if self.phase not in ("reading", "readingEnded"):
+        if not self._buzz_open():
             return BuzzResult(accepted=False, reason="wrong_phase")
 
         player = self.players.get(player_id)
@@ -319,18 +328,26 @@ class Room:
         if player.locked_out:
             return BuzzResult(accepted=False, reason="locked_out")
 
-        # 一度誰かが押したラウンドでは AI は押せない（継続後の押し直しを許さない）
-        if player.is_ai and self.buzzed_once:
+        # AI は一度押したラウンドで押し直さない（不正解でも、解除されても）
+        if player.is_ai and self.ai_pressed:
             return BuzzResult(accepted=False, reason="locked_out")
 
         self.buzzed = player
-        self.buzzed_once = True
         if player.is_ai:
+            self.ai_pressed = True
             self.ai_buzzed = True
         self.phase = "buzzed"
         # --- ここまで await 禁止 ---
 
         return BuzzResult(accepted=True, player=player)
+
+    def _buzz_open(self) -> bool:
+        """早押しを受け付ける状態か。受付の条件はここだけで決める。
+
+        不正解で継続した後の「再開待ち」は受け付けない（ユーザー判断）。ダブルチャンス
+        で待っている間も押せるようにするときは、ここを変えればよい。
+        """
+        return self.phase in ("reading", "readingEnded") and not self.awaiting_resume
 
     def reading_ended(self, round_id: int) -> bool:
         """問題音声を読み切った。まだ早押しは受け付ける。
@@ -356,6 +373,7 @@ class Room:
         if round_id != self.round_id or self.phase != "readingEnded":
             return False
         self.phase = "timeUp"
+        self.awaiting_resume = False
         return True
 
     def check(self, round_id: int) -> bool:
@@ -396,6 +414,8 @@ class Room:
             self.buzzed = None
             self.judgement = None
             self._resume_reading()
+            # 不正解の SE の後、司会者が「再開」を押すまで読み上げも早押しも止める
+            self.awaiting_resume = True
             return True
 
         self.phase = "result"
@@ -421,6 +441,15 @@ class Room:
         self._resume_reading()
         return True
 
+    def continue_reading(self, round_id: int) -> bool:
+        """不正解の後の「再開」。読み上げ（と早押しの受付）を再開する。"""
+        if round_id != self.round_id or not self.awaiting_resume:
+            return False
+        if self.phase not in ("reading", "readingEnded"):
+            return False
+        self.awaiting_resume = False
+        return True
+
     def _resume_reading(self) -> None:
         """続ける。読み切っていれば readingEnded、そうでなければ reading へ戻す。"""
         self.phase = "readingEnded" if self.reading_done else "reading"
@@ -434,6 +463,7 @@ class Room:
         # スマホには phase を問わず AI の回答を送るので、idle に前問の回答を残さない
         self.ai_answer = None
         self.ai_buzzed = False
+        self.awaiting_resume = False
         for player in self.players.values():
             player.locked_out = False
 
@@ -494,6 +524,7 @@ class Room:
             ai_answer=self._ai_answer_view(for_host, for_controller),
             remaining_questions=self._shuffler.remaining,
             total_questions=self._shuffler.total,
+            awaiting_resume=self.awaiting_resume,
         )
 
     def _ai_answer_view(

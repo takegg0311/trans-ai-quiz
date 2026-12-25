@@ -762,17 +762,28 @@ def test_snapshot_keeps_continuation_flags_and_reads_old_documents(environment: 
 
     value, _ = service.change(event["id"], play)
     saved = value["room"]
-    assert (saved["reading_done"], saved["buzzed_once"], saved["ai_buzzed"]) == (True, True, False)
+    # 人間が押して不正解。AI は押していないので ai_pressed は立たず、再開待ちが保存される
+    assert (saved["reading_done"], saved["ai_pressed"], saved["ai_buzzed"], saved["awaiting_resume"]) == (
+        True, False, False, True)
     questions = service.questions(value)
     restored = load_room(saved, questions)
-    assert restored.phase == "readingEnded" and restored.buzzed_once is True
+    assert restored.phase == "readingEnded" and restored.awaiting_resume is True
     ai = restored.join_ai("AI")
-    assert restored.buzz(ai.id, restored.round_id).accepted is False
-    # キーの無い既存ドキュメントは False として読む
-    legacy = {k: v for k, v in saved.items() if k not in ("reading_done", "ai_buzzed", "buzzed_once")}
-    old = load_room(legacy, questions)
-    assert (old.reading_done, old.ai_buzzed, old.buzzed_once) == (False, False, False)
-    assert dump_room(old)["buzzed_once"] is False
+    assert restored.buzz(ai.id, restored.round_id).reason == "wrong_phase"
+    restored.continue_reading(restored.round_id)
+    assert restored.buzz(ai.id, restored.round_id).accepted is True
+    # AI が押したラウンドは、スナップショットから復元しても押し直せない
+    pressed = load_room({**saved, "ai_pressed": True, "awaiting_resume": False}, questions)
+    ai = pressed.join_ai("AI")
+    assert pressed.buzz(ai.id, pressed.round_id).accepted is False
+    # キーの無い既存ドキュメントは False として読む。旧 buzzed_once は ai_buzzed から引き継ぐ
+    keys = ("reading_done", "ai_buzzed", "ai_pressed", "awaiting_resume")
+    legacy = {k: v for k, v in saved.items() if k not in keys}
+    old = load_room({**legacy, "buzzed_once": True}, questions)
+    assert (old.reading_done, old.ai_buzzed, old.ai_pressed, old.awaiting_resume) == (False, False, False, False)
+    assert dump_room(old)["ai_pressed"] is False
+    old_ai = load_room({**legacy, "ai_buzzed": True}, questions)
+    assert old_ai.ai_pressed is True
 
 
 def test_cloud_judged_goes_to_host_only_before_room_state(environment: Any) -> None:
@@ -1075,6 +1086,35 @@ def test_transaction_rechecks_qualification(environment: Any) -> None:
     with pytest.raises(HTTPException):
         service.change(event["id"], lambda room, v: execute_controller(
             room, v, SimpleNamespace(type="check", round_id=1), 2))
+
+
+def test_phone_continues_reading_after_wrong_answer(environment: Any) -> None:
+    """不正解の後は再開待ち。スマホの continue_reading で再開し、早押しが通る。"""
+    from app.cloud.service import execute_controller
+    settings, states, objects = environment
+    service = TournamentService(settings, states, objects)
+    event = service.start(archive(), 24)
+
+    def prepare(room: Any, value: Any) -> None:
+        value["controller_enabled"] = True
+        value["controller_epoch"] = 1
+        room.join("one", None)
+        room.join("two", None)
+        room.start_question()
+        room.buzz("p_1", room.round_id)
+    service.change(event["id"], prepare)
+    judge = SimpleNamespace(type="judge", round_id=1, correct=False)
+    value, result = service.change(event["id"], lambda room, v: execute_controller(room, v, judge, 1))
+    assert result.accepted and value["room"]["awaiting_resume"] is True
+    # 保存されたスナップショットから復元しても待っている（インスタンスが替わっても失われない）
+    restored = load_room(value["room"], service.questions(value))
+    assert restored.buzz("p_2", restored.round_id).reason == "wrong_phase"
+
+    resume = SimpleNamespace(type="continue_reading", round_id=1)
+    value, accepted = service.change(event["id"], lambda room, v: execute_controller(room, v, resume, 1))
+    assert accepted is True and value["room"]["awaiting_resume"] is False
+    restored = load_room(value["room"], service.questions(value))
+    assert restored.buzz("p_2", restored.round_id).accepted is True
 
 
 def test_controller_session_rejects_when_expired_or_off(environment: Any) -> None:

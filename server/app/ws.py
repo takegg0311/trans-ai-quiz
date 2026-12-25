@@ -302,6 +302,13 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
                                 await manager.send(host_socket, judged)
                         await manager.broadcast_state(room)
 
+                case "continue_reading":
+                    if not _require_host(is_host):
+                        await _deny(manager, websocket)
+                        continue
+                    if room.continue_reading(message.round_id):
+                        await manager.broadcast_state(room)
+
                 case "release":
                     if not _require_host(is_host):
                         await _deny(manager, websocket)
