@@ -247,6 +247,9 @@ export function App({ cloud = false, onEnded = () => {} }: { cloud?: boolean; on
   );
 
   // 新しい問題が読み込まれたら、ジングルを鳴らしてから読み上げを始める
+  const frozenLengthRef = useRef(frozenLength);
+  frozenLengthRef.current = frozenLength;
+
   const questionId = question?.id ?? null;
   useEffect(() => {
     if (question === null || phase !== 'reading' || paused) return;
@@ -268,6 +271,11 @@ export function App({ cloud = false, onEnded = () => {} }: { cloud?: boolean; on
     if (audio !== null) audio.currentTime = 0;
     setCurrentTime(0);
     setFrozenLength(null);
+    // 再開の effect は同じコミットで、この次に走る。state の更新はまだ反映されて
+    // いないので、前問の停止位置を ref でも捨てておく。残っていると
+    // 「止めた位置から再開」と解釈し、ジングルの間に問題音声を鳴らし始めて、
+    // ジングルの後で先頭へ巻き戻してしまう
+    frozenLengthRef.current = null;
     frozenRef.current = false;
     silentClockRef.current = { startedAt: null, elapsed: 0 };
 
@@ -353,9 +361,6 @@ export function App({ cloud = false, onEnded = () => {} }: { cloud?: boolean; on
     pauseSilentClock,
   ]);
 
-  const frozenLengthRef = useRef(frozenLength);
-  frozenLengthRef.current = frozenLength;
-
   /**
    * reading / readingEnded へ戻ったときの処理（解除・不正解からの継続・再接続）。
    * 何をするかは decideReadingReturn で決める。
@@ -390,6 +395,7 @@ export function App({ cloud = false, onEnded = () => {} }: { cloud?: boolean; on
         if (!silent && audio === null) break;
         playedRoundRef.current = roundId;
         frozenRef.current = false;
+        frozenLengthRef.current = null;
         setFrozenLength(null);
         setCurrentTime(0);
         silentClockRef.current = { startedAt: null, elapsed: 0 };
