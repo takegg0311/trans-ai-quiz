@@ -716,6 +716,15 @@ body {
 .cloud-overlay { position: fixed; inset: 0; background: #000a; z-index: 50; display: grid; place-items: center; padding: 1rem; }
 .cloud-dialog { background: #182033; color: white; border: 1px solid #64748b; border-radius: .75rem; max-width: 34rem; padding: 2rem; }
 .cloud-dialog .control { margin: .5rem; }
+/* 大会設定は、スマホ操作と問題の差し替えを横に並べ、縦に収まらなければ本文だけ
+   スクロールする（閉じるボタンは常に見える）。 */
+.cloud-dialog-settings { width: min(60rem, 100%); max-width: none; max-height: 100%; display: flex; flex-direction: column; padding: 1.25rem 1.5rem; }
+.cloud-dialog-settings h2 { margin: 0 0 .25rem; }
+.cloud-dialog-settings p { margin: .35rem 0; }
+.cloud-dialog-settings .settings-body { flex: 1 1 auto; min-height: 0; overflow-y: auto; display: grid; grid-template-columns: repeat(auto-fit, minmax(20rem, 1fr)); gap: 1rem; align-items: start; }
+.cloud-dialog-settings .settings-body fieldset { margin: 0; min-width: 0; }
+.cloud-dialog-settings .settings-footer { flex: 0 0 auto; padding-top: .5rem; }
+.cloud-dialog-settings .join-panel-qr { width: 12rem; height: 12rem; }
 
 /* ---- 司会者のスマホ ---- */
 .controller {
@@ -757,4 +766,4 @@ body {
   border-radius: .5rem;
 }
 .controller-panel { margin: .75rem 0; }
-.controller-panel .join-panel-qr { display: block; margin: .5rem auto; }
+.controller-panel .join-panel-qr { display: block; margin: .5rem auto; max-width: 100%; }

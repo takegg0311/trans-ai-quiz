@@ -164,9 +164,10 @@ export function TournamentSettings({ onEnded, phase, paused, open: openProp, onO
   };
   return <>
     <button className="control" onClick={() => setOpen(true)}>大会設定</button>
-    {open && <div className="cloud-overlay"><section role="dialog" aria-modal="true" aria-labelledby="settings-title" className="cloud-dialog">
+    {open && <div className="cloud-overlay"><section role="dialog" aria-modal="true" aria-labelledby="settings-title" className="cloud-dialog cloud-dialog-settings">
       <h2 id="settings-title">大会設定</h2>
       <p>終了日時：{expires === null ? '確認中…' : new Date(expires * 1000).toLocaleString()}</p>
+      <div className="settings-body">
       {onControllerToggle && <ControllerPanel enabled={controllerEnabled}
         canEnable={phase === undefined || phase === 'idle' || phase === 'result' || phase === 'timeUp'}
         onToggle={onControllerToggle} />}
@@ -183,11 +184,14 @@ export function TournamentSettings({ onEnded, phase, paused, open: openProp, onO
         {replaceError && <p role="alert" className="host-error">{replaceError}</p>}
         {replaced !== null && <p role="status">問題を差し替えました（{replaced}問）。</p>}
       </fieldset>
+      </div>
+      <div className="settings-footer">
       <p>終了すると、すべての参加者の接続が無効になります。</p>
       {error && <p role="alert">{error}</p>}
       {confirm ? <button disabled={busy} className="control wrong" onClick={() => void end()}>{busy ? '終了中…' : '大会を終了する（確定）'}</button>
         : <button className="control wrong" onClick={() => setConfirm(true)}>大会を終了…</button>}
       <button disabled={busy} className="control" onClick={() => { setOpen(false); setConfirm(false); }}>閉じる</button>
+      </div>
     </section></div>}
   </>;
 }
