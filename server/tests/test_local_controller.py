@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from contextlib import contextmanager
 from collections.abc import Iterator
 
@@ -276,3 +277,33 @@ def test_503_without_quiz_data(clock: Clock) -> None:
         assert c.post("/api/controller/pairing", headers={"X-Host-Token": HOST_TOKEN}).status_code == 503
         assert c.post("/api/controller/session", json={"token": "x"}).status_code == 503
         assert c.get("/api/controller/session").status_code == 503
+
+
+def test_phone_gets_full_ai_answer_while_reading_and_no_judged(client: TestClient) -> None:
+    with host_ws(client) as host:
+        enable(host)
+        with phone_ws(pair(client)) as psock:
+            host.send_json({"type": "ai_join", "name": "AI"})
+            psock.send_json({"type": "start_question"})
+            receive_until(psock, "room_state", where=lambda m: m["phase"] == "reading")
+            room: Room = client.app.state.room
+            host.send_json({"type": "ai_buzz", "round_id": room.round_id})
+            receive_until(psock, "room_state", where=lambda m: m["phase"] == "buzzed")
+            host.send_json({"type": "ai_answer", "round_id": room.round_id, "answer": "回答", "reason": "理由",
+                            "models": [], "read_text": "問"})
+            state = receive_until(psock, "room_state", where=lambda m: m["ai_answer"] is not None)
+            assert state["phase"] == "buzzed"
+            assert state["ai_answer"]["answer"] == "回答"
+            host_state = receive_until(host, "room_state", where=lambda m: m["ai_answer"] is not None)
+            assert host_state["ai_answer"].get("models") in (None, [])
+            psock.send_json({"type": "judge", "round_id": room.round_id, "correct": True})
+            receive_until(host, "judged")
+            # スマホには judged を送らない
+            seen = []
+            psock.send_json({"type": "next"})
+            for _ in range(10):
+                message = json.loads(psock.receive_text())
+                seen.append(message["type"])
+                if message["type"] == "room_state" and message["phase"] == "idle":
+                    break
+            assert "judged" not in seen
