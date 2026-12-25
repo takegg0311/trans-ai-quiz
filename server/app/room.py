@@ -9,6 +9,7 @@
                               │ └─── judge(正解) ───────────────▶ result
                               ├───── judge(不正解)（続ける）──┐
                               └───── release（押し間違い）────┴▶ reading / readingEnded
+                                       （不正解の後は awaiting_resume。continue_reading まで待つ）
                                                  result ──next──▶ idle
 
 reading / readingEnded のどちらへ戻るかは reading_done（音声を読み切ったか）で決める。
@@ -16,6 +17,11 @@ buzzed からの judge が不正解なら、押した人を locked_out にして
 投影に正解を出さずに判定する（司会者のスマホで正解を見る）ための経路で、
 check を経た不正解は従来どおり result で終わる（正解を投影した後で続けると
 答えが全員に見えるため）。
+
+不正解で続けた後は awaiting_resume が立ち、司会者の continue_reading まで
+読み上げも早押しも止まる（受付の条件は _buzz_open）。release は待たない。
+AI は一度押したラウンドで押し直さない（ai_pressed）。人間の回答権が外れて
+読み上げが再開すれば、AI の判定も再開する（フロント）。
 
 早押しを受け付けるのは reading と readingEnded。音声を読み切っても
 締め切らないのは、読み切ってから数秒は押させるのが通例のため。
