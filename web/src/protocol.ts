@@ -140,6 +140,8 @@ export type ClientMessage =
   | { type: 'check'; round_id: number }
   | { type: 'judge'; round_id: number; correct: boolean }
   | { type: 'release'; round_id: number }
+  /** 不正解の後の「再開」。読み上げと早押しの受付を再開する */
+  | { type: 'continue_reading'; round_id: number }
   | { type: 'next' }
   | { type: 'resume' }
   | { type: 'ai_toggle'; enabled: boolean }
@@ -164,6 +166,11 @@ export type RoomStateMessage = {
   /** 司会者のスマホ操作が ON か（クラウド版）。ON の間、投影は進行ボタンを出さない */
   controller_enabled?: boolean;
   ai_read_text?: string;
+  /**
+   * 不正解で継続した後、司会者の「再開」を待っている。phase は reading / readingEnded の
+   * ままだが、読み上げは止まり、早押しも受け付けない。
+   */
+  awaiting_resume?: boolean;
   round_id: number;
   phase: Phase;
   players: PlayerView[];

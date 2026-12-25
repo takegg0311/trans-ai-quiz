@@ -32,6 +32,7 @@ function view(state: RoomStateMessage | null, handlers: Partial<Record<string, (
   return render(
     <ControllerView state={state} connected onStart={handlers.start ?? noop} onTimeUp={handlers.timeUp ?? noop}
       onJudge={(correct) => (correct ? handlers.right : handlers.wrong)?.()} onRelease={handlers.release ?? noop}
+      onContinue={handlers.continue ?? noop}
       onNext={handlers.next ?? noop} onResume={handlers.resume ?? noop} />,
   );
 }
@@ -54,6 +55,25 @@ describe('ControllerView のボタン', () => {
   it('readingEnded はタイムアップ', () => {
     view(make('readingEnded'));
     expect(buttons()).toEqual(['タイムアップ']);
+  });
+
+  it('不正解の後（再開待ち）は再開を出す。押すまで他のボタンは出さない', () => {
+    const resume = vi.fn();
+    view(make('reading', { awaiting_resume: true }), { continue: resume });
+    expect(buttons()).toEqual(['再開']);
+    expect(screen.getByText(/再開を待っています/)).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: '再開' }));
+    expect(resume).toHaveBeenCalledTimes(1);
+  });
+
+  it('読み切り後の再開待ちは、再開とタイムアップを出す', () => {
+    view(make('readingEnded', { awaiting_resume: true }));
+    expect(buttons()).toEqual(['再開', 'タイムアップ']);
+  });
+
+  it('再開した後（awaiting_resume が false）は再開を出さない', () => {
+    view(make('reading', { awaiting_resume: false }));
+    expect(buttons()).toEqual([]);
   });
 
   it('buzzed は 正解 / 不正解（続ける） / 解除して続ける', () => {

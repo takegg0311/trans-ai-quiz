@@ -48,6 +48,20 @@ describe('HostFooter', () => {
     expect(screen.queryByRole('status')).toBeNull();
   });
 
+  it('不正解の後の再開待ちは、OFF なら再開ボタンを出し、ON では出さない', () => {
+    let continued = 0;
+    render(<HostFooter {...base} phase="reading" awaitingResume onContinue={() => { continued += 1; }} />);
+    expect(names()).toEqual(['再開']);
+    screen.getByRole('button', { name: '再開' }).click();
+    expect(continued).toBe(1);
+    cleanup();
+    render(<HostFooter {...base} phase="readingEnded" awaitingResume />);
+    expect(names()).toEqual(['再開', 'タイムアップ']);
+    cleanup();
+    render(<HostFooter {...base} controllerEnabled phase="reading" awaitingResume />);
+    expect(names()).toEqual([]);
+  });
+
   it('音声を有効にするボタンは、必要なときだけ出す', () => {
     render(<HostFooter {...base} controllerEnabled needsAudioUnlock />);
     expect(names()).toEqual(['クリックして音声を有効にする']);

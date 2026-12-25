@@ -11,6 +11,8 @@ export type ControllerActions = {
   onTimeUp: () => void;
   onJudge: (correct: boolean) => void;
   onRelease: () => void;
+  /** 不正解の後の「再開」 */
+  onContinue: () => void;
   onNext: () => void;
   onResume: () => void;
 };
@@ -45,7 +47,9 @@ export function ControllerView({ state, connected, ...actions }: Props) {
   return (
     <main className="controller">
       <header className="controller-head">
-        <span className="controller-phase">{PHASE_LABEL[state.phase]}</span>
+        <span className="controller-phase">
+          {state.awaiting_resume === true ? '不正解（再開を待っています）' : PHASE_LABEL[state.phase]}
+        </span>
         <span className="controller-remaining">
           残り {state.remaining_questions} / {state.total_questions}
         </span>
@@ -162,9 +166,17 @@ function Buttons({ state, connected, ...actions }: Props & ControllerActions) {
       );
     case 'readingEnded':
       return (
-        <button type="button" className="control primary" disabled={disabled} onClick={actions.onTimeUp}>
-          タイムアップ
-        </button>
+        <>
+          {state.awaiting_resume === true && (
+            <button type="button" className="control primary" disabled={disabled} onClick={actions.onContinue}>
+              再開
+            </button>
+          )}
+          <button type="button" className={state.awaiting_resume === true ? 'control' : 'control primary'}
+            disabled={disabled} onClick={actions.onTimeUp}>
+            タイムアップ
+          </button>
+        </>
       );
     case 'buzzed':
     case 'check':
@@ -190,6 +202,16 @@ function Buttons({ state, connected, ...actions }: Props & ControllerActions) {
           次の問題へ
         </button>
       );
+    case 'reading':
+      // 不正解の後は、司会者の「再開」まで読み上げも早押しも止まっている
+      if (state.awaiting_resume === true) {
+        return (
+          <button type="button" className="control primary" disabled={disabled} onClick={actions.onContinue}>
+            再開
+          </button>
+        );
+      }
+      return <p className="control-hint">読み上げ中…（早押しを待っています）</p>;
     default:
       // reading はボタンなし。読み上げが終わるか誰かが押すのを待つ
       return <p className="control-hint">読み上げ中…（早押しを待っています）</p>;

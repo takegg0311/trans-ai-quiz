@@ -95,6 +95,7 @@ function Session() {
       onTimeUp={() => send({ type: 'time_up', round_id: roundId })}
       onJudge={(correct) => send({ type: 'judge', round_id: roundId, correct })}
       onRelease={() => send({ type: 'release', round_id: roundId })}
+      onContinue={() => send({ type: 'continue_reading', round_id: roundId })}
       onNext={() => send({ type: 'next' })}
       onResume={() => send({ type: 'resume' })}
     />

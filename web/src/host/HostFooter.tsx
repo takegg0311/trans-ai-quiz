@@ -13,6 +13,9 @@ type Props = {
   paused: boolean;
   connected: boolean;
   controllerEnabled: boolean;
+  /** 不正解の後の再開待ち。スマホ操作を OFF に戻したときに、投影から再開できるようにする */
+  awaitingResume?: boolean;
+  onContinue?: () => void;
   /** スマホ操作が ON で、まだ投影が操作されていない（自動再生が拒否されうる） */
   needsAudioUnlock: boolean;
   /** 「AI回答を再実行」を出すか */
@@ -43,6 +46,8 @@ export function HostFooter(props: Props) {
         <Controls
           phase={phase}
           connected={connected}
+          awaitingResume={props.awaitingResume}
+          onContinue={props.onContinue}
           onStart={props.onStart}
           onTimeUp={props.onTimeUp}
           onCheck={props.onCheck}

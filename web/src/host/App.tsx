@@ -143,6 +143,8 @@ export function App({ cloud = false, onEnded = () => {} }: { cloud?: boolean; on
   const aiAnswerRef = useRef<(round: number, questionId: string, readText: string) => void>(
     () => {},
   );
+  /** AI の押下が受理されたことの記録（このラウンドでは AI は押し直さない） */
+  const aiOwnPressRef = useRef<() => void>(() => {});
   /** 参加者一覧。buzz_accepted が AI のものかを見分けるため、最新値を ref に持つ */
   const sendMessageRef = useRef<(message: ClientMessage) => void>(() => {});
   const playersRef = useRef<RoomStateMessage['players']>([]);
@@ -155,7 +157,9 @@ export function App({ cloud = false, onEnded = () => {} }: { cloud?: boolean; on
     (message: ServerMessage) => {
       switch (message.type) {
         case 'room_state':
-          if (message.paused || message.buzzed !== null) {
+          // 不正解の後の再開待ちも止める。投影を再読み込みしたときに、待ち状態の
+          // 問題を先頭から再生し始めないため
+          if (message.paused || message.buzzed !== null || message.awaiting_resume === true) {
             freeze();
             aiStopRef.current();
           }
@@ -178,6 +182,7 @@ export function App({ cloud = false, onEnded = () => {} }: { cloud?: boolean; on
           const isAi = playersRef.current.some(
             (player) => player.id === message.player_id && player.is_ai,
           );
+          if (isAi) aiOwnPressRef.current();
           if (isAi && frozen !== null) {
             if (cloud) sendMessageRef.current({ type: 'ai_context', round_id: message.round_id, read_text: frozen.text });
             aiAnswerRef.current(message.round_id, frozen.questionId, frozen.text);
@@ -212,6 +217,10 @@ export function App({ cloud = false, onEnded = () => {} }: { cloud?: boolean; on
 
   sendMessageRef.current = send;
   const paused = state?.paused === true;
+  /** 不正解の後、司会者の「再開」を待っている */
+  const awaitingResume = state?.awaiting_resume === true;
+  const awaitingResumeRef = useRef(awaitingResume);
+  awaitingResumeRef.current = awaitingResume;
   const controllerEnabled = state?.controller_enabled === true;
   const phase = state?.phase ?? 'idle';
   const roundId = state?.round_id ?? 0;
@@ -233,6 +242,7 @@ export function App({ cloud = false, onEnded = () => {} }: { cloud?: boolean; on
   const aiMode = aiAnswerMode({ phase, buzzedIsAi, hasAnswer: state?.ai_answer != null });
   aiStopRef.current = ai.stop;
   aiAnswerRef.current = ai.answer;
+  aiOwnPressRef.current = ai.markOwnPress;
 
   /** AI の参加を切り替える。参加させる側だけサーバへ登録を送る */
   const handleToggleAi = useCallback(
@@ -253,6 +263,10 @@ export function App({ cloud = false, onEnded = () => {} }: { cloud?: boolean; on
   const questionId = question?.id ?? null;
   useEffect(() => {
     if (question === null || phase !== 'reading' || paused) return;
+    // 不正解の後の再開待ちで読み込んだ（再読み込み・再接続）場合は始めない。
+    // 再開の effect が、司会者の「再開」の後に先頭から再生する。
+    // ref で見る: 依存に入れると、再開のたびに出題と同じ処理が走ってしまう
+    if (awaitingResumeRef.current) return;
 
     const silent = question.audioUrl === null;
     const audio = audioRef.current;
@@ -377,6 +391,7 @@ export function App({ cloud = false, onEnded = () => {} }: { cloud?: boolean; on
     const action = decideReadingReturn({
       phase,
       paused,
+      awaitingResume,
       waitingForSe: seWaiting,
       playedOnThisPage: playedRoundRef.current === roundId,
       frozen: frozenLengthRef.current !== null,
@@ -424,23 +439,36 @@ export function App({ cloud = false, onEnded = () => {} }: { cloud?: boolean; on
         }
         break;
 
+      case 'wait-resume':
       case 'wait-se':
       case 'none':
         break;
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [phase, paused, roundId, seWaiting, question?.id, state?.question?.id, resumeSilentClock, startSilentClock, currentPosition]);
+  }, [phase, paused, roundId, awaitingResume, seWaiting, question?.id, state?.question?.id, resumeSilentClock, startSilentClock, currentPosition]);
+
+  /**
+   * 人間の回答権が外れて読み上げが再開したら、AI も判定を再開する。
+   * 不正解の後は「再開」を押し、SE が終わってから。解除（release）はすぐ。
+   * AI が押したラウンドでは再開しない（useAiPlayer が見る）。
+   */
+  useEffect(() => {
+    if (paused || awaitingResume || seWaiting) return;
+    if (phase === 'reading' || phase === 'readingEnded') ai.resume();
+    // ai は毎回作り直される。必要なのは安定した resume だけ
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [phase, paused, awaitingResume, seWaiting, ai.resume]);
 
   /** 音声を有効にする。reading で問題音声が鳴っていなければ再生する */
   const handleUnlockAudio = useCallback(() => {
     setActivated(true);
     const audio = audioRef.current;
-    if (phase !== 'reading' || paused || seWaiting) return;
+    if (phase !== 'reading' || paused || seWaiting || awaitingResume) return;
     if (audio === null || !audio.paused || audio.ended) return;
     void audio.play().catch((reason: unknown) => {
       console.warn('[host] 問題音声を再生できませんでした', reason);
     });
-  }, [phase, paused, seWaiting]);
+  }, [phase, paused, seWaiting, awaitingResume]);
 
   // 操作されたら「音声を有効にする」を引っ込める
   useEffect(() => {
@@ -650,6 +678,8 @@ export function App({ cloud = false, onEnded = () => {} }: { cloud?: boolean; on
         paused={paused}
         connected={status === 'open'}
         controllerEnabled={controllerEnabled}
+        awaitingResume={awaitingResume}
+        onContinue={() => send({ type: 'continue_reading', round_id: roundId })}
         needsAudioUnlock={controllerEnabled && !activated}
         showAiRetry={cloud && buzzedIsAi && state?.ai_answer == null && Boolean(state?.ai_read_text)}
         aiRetryDisabled={ai.answerPending || status !== 'open'}

@@ -2,11 +2,14 @@
  * reading / readingEnded へ戻ったとき、投影が何をするか。
  *
  * 戻るのは、解除（release）、不正解からの継続、投影の再接続の 3 つ。
+ * 不正解からの継続は、wrong の SE が終わり、司会者が「再開」を押してから動く。
  * 判断を 1 つの関数に切り出し、Vitest で確かめる。
  */
 import type { Phase } from '../protocol';
 
 export type ReadingReturn =
+  /** 不正解の後、司会者の「再開」を待つ。音声も文字送りも止めたまま */
+  | 'wait-resume'
   /** wrong の SE が鳴り終わるのを待つ。終われば再評価する */
   | 'wait-se'
   /** 全文を表示する（readingEnded に戻った） */
@@ -20,6 +23,8 @@ export type ReadingReturn =
 export function decideReadingReturn(input: {
   phase: Phase;
   paused: boolean;
+  /** サーバの awaiting_resume。不正解で継続した後、司会者の「再開」を待っている */
+  awaitingResume: boolean;
   /** judged(correct=false) を受け、SE がまだ鳴っている */
   waitingForSe: boolean;
   /** このページで、この問題の再生を一度でも始めたか */
@@ -39,8 +44,13 @@ export function decideReadingReturn(input: {
 
   if (input.phase !== 'reading') return 'none';
 
-  // 不正解の SE が鳴り終わってから問題音声を再開する（出題時に set の後で
-  // 読み上げを始めるのと同じ）。judged を伴わずに戻った場合は待たない
+  // 不正解の後は、司会者の「再開」まで動かさない。投影を再読み込みした場合も、
+  // サーバが待ち状態を持っているので、先頭から再生し始めない
+  if (input.awaitingResume) return 'wait-resume';
+
+  // 再開が SE の終わる前に押された場合は、SE が鳴り終わってから問題音声を再開する
+  // （出題時に set の後で読み上げを始めるのと同じ）。judged を伴わずに戻った場合
+  // （解除、取りこぼし）は待たない
   if (input.waitingForSe) return 'wait-se';
 
   // buzzed の間に投影を読み込むと、最初の room_state の freeze() の時点では

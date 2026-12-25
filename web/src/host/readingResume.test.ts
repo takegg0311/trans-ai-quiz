@@ -4,6 +4,7 @@ import { decideReadingReturn } from './readingResume';
 const base = {
   phase: 'reading' as const,
   paused: false,
+  awaitingResume: false,
   waitingForSe: false,
   playedOnThisPage: true,
   frozen: true,
@@ -11,6 +12,28 @@ const base = {
 };
 
 describe('decideReadingReturn', () => {
+  it('不正解の後は、再開を押すまで待つ（SE が終わっていても）', () => {
+    expect(decideReadingReturn({ ...base, awaitingResume: true })).toBe('wait-resume');
+    expect(decideReadingReturn({ ...base, awaitingResume: true, waitingForSe: true })).toBe('wait-resume');
+  });
+
+  it('投影を読み込み直して待ち状態のままなら、先頭から再生し始めない', () => {
+    expect(decideReadingReturn({ ...base, awaitingResume: true, playedOnThisPage: false, frozen: false }))
+      .toBe('wait-resume');
+  });
+
+  it('再開が SE の終わる前に押されたら、SE が終わるまで待つ', () => {
+    expect(decideReadingReturn({ ...base, awaitingResume: false, waitingForSe: true })).toBe('wait-se');
+  });
+
+  it('再開して SE も終わっていれば、続きから再開する', () => {
+    expect(decideReadingReturn({ ...base, awaitingResume: false, waitingForSe: false })).toBe('resume');
+  });
+
+  it('readingEnded では、待っていても全文を表示する（読み上げは終わっている）', () => {
+    expect(decideReadingReturn({ ...base, phase: 'readingEnded', awaitingResume: true })).toBe('show-full');
+  });
+
   it('judged(correct=false) の後は SE が終わるまで待つ', () => {
     expect(decideReadingReturn({ ...base, waitingForSe: true })).toBe('wait-se');
   });
