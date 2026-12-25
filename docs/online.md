@@ -38,7 +38,7 @@ cd server && uv sync && uv run uvicorn app.main:app --host 0.0.0.0 --port 8000
 - **参加者**は QR を読み取り、名前を入力して参加する
 - 参加後でも、回答者画面の右上のボタンから名前を変更できる（入力ミスや端末の引き継ぎ向け）
 
-`questions.csv` の検証に失敗した場合、サーバは起動するが**オンライン版は使えない**（`/host` `/player` `/ws` が 503 を返す）。
+`questions.csv` の検証に失敗した場合、サーバは起動するが**オンライン版は使えない**（`/host` `/player` `/controller` `/ws` `/api/controller/*` が 503 を返す）。
 どの行が問題かを起動時に表示するので、直してから再度起動する。
 
 サーバ自体を起動させるのは、[LLM 中継](llm.md)が出題データに依存しないため。
@@ -155,8 +155,8 @@ npm test -w web
 5. 「正解」「不正解」を押して判定する
 6. 「次の問題へ」で次へ進む
 
-クラウド版（大会モード）では、大会設定の「スマホ操作」を ON にすると、
-司会者のスマホから進行と正誤判定ができる（[cloud-run.md](cloud-run.md#開催する)）。
+司会者のスマホから進行と正誤判定もできる。投影の「スマホ操作」（クラウド版は大会設定の中）を ON にして
+QR を出し、スマホで読み取る（クラウド版は [cloud-run.md](cloud-run.md#開催する)、ローカル版は[下記](#ローカル版のスマホ操作)）。
 スマホには出題した時点から問題文の全文と正解を出す。回答権が入ったら、
 **投影に正解を出さずに**スマホで判定する（チェックを経ない）。ON の間、投影の進行ボタンは出ない。
 
@@ -195,6 +195,29 @@ AI を `release` すると `ai_buzzed` は下りるが `ai_pressed` は下りな
 
 判定が受理されると、サーバは出題者接続（投影）にだけ `judged`（`round_id`・`player_id`・`correct`）を
 `room_state` より先に送り、投影はそれを受けて正誤の SE を鳴らす（スマホから判定しても鳴らすため）。
+
+## ローカル版のスマホ操作
+
+クラウド版と同じ部品（`controller.py`・`ControllerPanel`・`web/src/controller/`）を使い、
+ローカル版には状態と窓口（`local_controller.py`）だけを足している。
+
+- 投影の「スマホ操作」ボタンから設定モーダルを開き、トグルを ON にして「スマホを接続する」で QR を出す。
+  QR は 5 分で失効し、1 回だけ使える。接続できるスマホは常に 1 台で、つなぎ直すと前の端末は外れる
+- 状態（ON/OFF・epoch・ペアリング中のトークン・Cookie の署名鍵）は**プロセスのメモリ**にある。
+  **サーバを再起動すると OFF に戻り、スマホの Cookie も無効になる**ので、投影から ON にして QR を出し直す
+  （出題の状態も再起動で消えるため、スマホだけ引き継がない）
+- ペアリングの発行は `X-Host-Token` ヘッダ（出題者用 URL の `token`）が要る。Cookie は HttpOnly・SameSite=Strict で、
+  http で使うため Secure は付けない。有効期間は 24 時間
+- QR の URL は `http://<LAN IP>:<ポート>/controller?pair=...`。トークンと Cookie は LAN 上を平文で流れる
+  （`HOST_TOKEN` を URL で渡している今の前提と同じ、同一 LAN のクローズドな利用）
+- `start_question` は `idle` / `result`、`next` は `result` / `timeUp` のときだけ受け付ける（出題者の接続にも掛かる）。
+  スマホの二度押しで出題中の問題が差し替わらないようにするため
+- 開発時（Vite dev server 経由）のスマホ接続は対象外。`npm run build -w web` の後にサーバが配信する構成で使う
+
+> [!NOTE]
+> **既知の制限:** 司会者のスマホは画面が自動でロックされる。画面ロックを防ぐ Screen Wake Lock API は
+> secure context（https）でしか使えず、http のローカル版では `useWakeLock` が何もしない。
+> **司会者のスマホは自動ロックを切るか、時間を延ばしておくこと。**
 
 ## AI 参加者
 
@@ -346,6 +369,7 @@ AI_READING_ENDED_DELAY_MS=0 uv run uvicorn app.main:app --host 0.0.0.0 --port 80
 | 状態の同期 | 差分ではなく状態全体を配る。再接続は繋ぎ直すだけで復元される |
 | 文字送り | 出題者フロントが `.lab` から計算する。サーバは介在しない |
 | 参加者の同一性 | サーバ発行の token を `localStorage` に持つ。リロードしても復帰する |
+| スマホ操作（ローカル版） | 状態はメモリ。再起動で OFF に戻り、Cookie も無効になる（[詳細](#ローカル版のスマホ操作)） |
 | AI の早押し | 出題者フロントが Jev で判定し `ai_buzz` を送る。判定は `Room.buzz` に委ねる |
 | AI の回答 | 出題者フロントが 3 モデルへ投げて合議し、結果だけをサーバへ預ける |
 | AI の回答の秘匿 | 正解とは別の phase 集合で制御する（押した直後から出す） |
@@ -359,6 +383,8 @@ server/
 │   ├── quiz.py       questions.csv の読み込みと検証・出題の抽選
 │   ├── protocol.py   WebSocket メッセージの定義（web/src/protocol.ts と対）
 │   ├── room.py       ルーム状態機械。早押し判定の本体
+│   ├── controller.py       スマホ接続の保存先に依らない規則（両版で共有）
+│   ├── local_controller.py ローカル版のスマホ操作の状態と HTTP の窓口
 │   └── ws.py         WebSocket エンドポイント・権限の検証
 └── tests/
 
