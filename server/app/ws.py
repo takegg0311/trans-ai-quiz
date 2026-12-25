@@ -10,9 +10,10 @@ host_token 1 本で足りる。オープンネットワークへ出す段にな�
 
 from __future__ import annotations
 
+import json
 import logging
 
-from fastapi import APIRouter, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, HTTPException, WebSocket, WebSocketDisconnect
 from pydantic import TypeAdapter, ValidationError
 from starlette.websockets import WebSocketState
 
@@ -25,6 +26,8 @@ from .protocol import (
     JudgedMessage,
     WelcomeMessage,
 )
+from .controller import controller_state, is_allowed_operation
+from .local_controller import LocalController
 from .room import Room
 
 logger = logging.getLogger(__name__)
@@ -41,10 +44,31 @@ class ConnectionManager:
     別々に持つ。
     """
 
-    def __init__(self) -> None:
+    def __init__(self, controller: LocalController | None = None) -> None:
         # player_id -> WebSocket
         self.players: dict[str, WebSocket] = {}
         self.hosts: set[WebSocket] = set()
+        # 司会者のスマホ。judged は hosts にだけ送るので、hosts には入れない
+        self.controllers: set[WebSocket] = set()
+        self.controller = controller if controller is not None else LocalController()
+
+    async def close_controllers(self, code: int = 4403) -> None:
+        """スマホ接続を閉じる。OFF にしたとき・別の端末がペアリングしたとき。
+
+        ローカル版は 1 プロセスなので、クラウド版のような監視ループは要らない。
+        """
+        for websocket in list(self.controllers):
+            self.controllers.discard(websocket)
+            if websocket.client_state is WebSocketState.CONNECTED:
+                try:
+                    await websocket.send_text(
+                        ErrorMessage(
+                            code="forbidden", message="スマホの接続が無効になりました。"
+                        ).model_dump_json()
+                    )
+                    await websocket.close(code=code, reason="forbidden")
+                except (WebSocketDisconnect, RuntimeError):
+                    logger.debug("スマホ接続は切断済みでした", exc_info=True)
 
     async def send(self, websocket: WebSocket, message: object) -> None:
         """1 件送る。切断済みなら黙って捨てる。"""
@@ -56,16 +80,32 @@ class ConnectionManager:
             # 送信中に切れることは普通に起きる。ここで落とさない
             logger.debug("送信先が切断済みでした", exc_info=True)
 
+    async def send_dict(self, websocket: WebSocket, message: dict[str, object]) -> None:
+        if websocket.client_state is not WebSocketState.CONNECTED:
+            return
+        try:
+            await websocket.send_text(json.dumps(message))
+        except (WebSocketDisconnect, RuntimeError):
+            logger.debug("送信先が切断済みでした", exc_info=True)
+
     async def broadcast_state(self, room: Room) -> None:
         """全員へ現在の状態を送る。
 
         差分ではなく丸ごと送るので、受け取った側は上書きするだけでよい。
         """
-        host_message = room.to_state_message(for_host=True)
+        # 出題者にだけ、スマホ操作が ON かを載せる（クラウド版の room_state と同じキー）
+        host_message = room.to_state_message(for_host=True).model_dump()
+        host_message["controller_enabled"] = self.controller.enabled
         player_message = room.to_state_message(for_host=False)
 
         for websocket in list(self.hosts):
-            await self.send(websocket, host_message)
+            await self.send_dict(websocket, host_message)
+        if self.controllers:
+            phone_message = controller_state(
+                room, paused=False, version=0, controller_enabled=True
+            )
+            for websocket in list(self.controllers):
+                await self.send_dict(websocket, phone_message)
         for websocket in list(self.players.values()):
             await self.send(websocket, player_message)
 
@@ -102,10 +142,30 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
 
     manager = _get_manager(websocket)
     host_token: str = websocket.app.state.host_token
+    controller: LocalController = manager.controller
 
     # この接続の素性。最初の join / host_hello で決まる
     player_id: str | None = None
     is_host = False
+    # スマホ接続の Cookie の epoch。None ならスマホではない
+    controller_epoch: int | None = None
+
+    if websocket.query_params.get("role") == "controller":
+        # accept の後で閉じる。accept 前に閉じるとブラウザには 1006 として届き、
+        # useConnection が再接続を続ける（4403 / 4404 だけが終わりとして扱われる）
+        try:
+            controller_epoch = controller.credential(websocket)["epoch"]
+        except HTTPException:
+            await websocket.close(code=4403, reason="forbidden")
+            return
+        manager.controllers.add(websocket)
+        await manager.send(
+            websocket, WelcomeMessage(player_id="controller", token="", role="controller")
+        )
+        await manager.send_dict(
+            websocket,
+            controller_state(room, paused=False, version=0, controller_enabled=True),
+        )
 
     try:
         while True:
@@ -119,6 +179,15 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
                     ErrorMessage(code="invalid_message", message="メッセージの形式が不正です。"),
                 )
                 continue
+
+            if controller_epoch is not None:
+                # スマホは許可された操作だけ。資格は各操作の直前にも確かめる
+                # （OFF や別の端末への切り替えを、接続の寿命に頼らず止める）
+                if not is_allowed_operation(message.type) or not controller.qualified(
+                    controller_epoch
+                ):
+                    await _deny(manager, websocket)
+                    continue
 
             match message.type:
                 case "join":
@@ -182,8 +251,19 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
                     await manager.broadcast_state(room)
 
                 case "start_question":
-                    if not _require_host(is_host):
+                    if not _require_host(is_host or controller_epoch is not None):
                         await _deny(manager, websocket)
+                        continue
+                    # 二重クリックや別タブによる、出題中の問題の差し替え（1 問の消費）を防ぐ。
+                    # スマホの「出題」の二度押しもここで止まる。出題者の接続にも掛ける
+                    if room.phase not in ("idle", "result"):
+                        await manager.send(
+                            websocket,
+                            ErrorMessage(
+                                code="invalid_operation",
+                                message="現在の問題を終了してください。",
+                            ),
+                        )
                         continue
                     if room.start_question(message.question_id) is None:
                         await manager.send(
@@ -194,14 +274,14 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
                     await manager.broadcast_state(room)
 
                 case "reading_ended":
-                    if not _require_host(is_host):
+                    if not _require_host(is_host or controller_epoch is not None):
                         await _deny(manager, websocket)
                         continue
                     if room.reading_ended(message.round_id):
                         await manager.broadcast_state(room)
 
                 case "time_up":
-                    if not _require_host(is_host):
+                    if not _require_host(is_host or controller_epoch is not None):
                         await _deny(manager, websocket)
                         continue
                     if room.time_up(message.round_id):
@@ -210,7 +290,7 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
                 case "ai_join":
                     # AI の登録は出題者フロントからのみ。回答者が勝手に
                     # AI を増やせると、投影の一覧が荒れる
-                    if not _require_host(is_host):
+                    if not _require_host(is_host or controller_epoch is not None):
                         await _deny(manager, websocket)
                         continue
                     room.join_ai(message.name)
@@ -219,7 +299,7 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
                 case "ai_buzz":
                     # AI の早押しは出題者フロントからのみ。Jev の判定は
                     # 文字位置を持つ出題者フロントで行っている
-                    if not _require_host(is_host):
+                    if not _require_host(is_host or controller_epoch is not None):
                         await _deny(manager, websocket)
                         continue
 
@@ -259,7 +339,7 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
                     await manager.broadcast_state(room)
 
                 case "ai_answer":
-                    if not _require_host(is_host):
+                    if not _require_host(is_host or controller_epoch is not None):
                         await _deny(manager, websocket)
                         continue
                     # 受け取っても phase は変えない。判定は出題者が
@@ -276,14 +356,14 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
                         await manager.broadcast_state(room)
 
                 case "check":
-                    if not _require_host(is_host):
+                    if not _require_host(is_host or controller_epoch is not None):
                         await _deny(manager, websocket)
                         continue
                     if room.check(message.round_id):
                         await manager.broadcast_state(room)
 
                 case "judge":
-                    if not _require_host(is_host):
+                    if not _require_host(is_host or controller_epoch is not None):
                         await _deny(manager, websocket)
                         continue
                     # 継続（buzzed からの不正解）では judge の後に buzzed が空になる
@@ -303,24 +383,49 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
                         await manager.broadcast_state(room)
 
                 case "continue_reading":
-                    if not _require_host(is_host):
+                    if not _require_host(is_host or controller_epoch is not None):
                         await _deny(manager, websocket)
                         continue
                     if room.continue_reading(message.round_id):
                         await manager.broadcast_state(room)
 
                 case "release":
-                    if not _require_host(is_host):
+                    if not _require_host(is_host or controller_epoch is not None):
                         await _deny(manager, websocket)
                         continue
                     if room.release(message.round_id):
                         await manager.broadcast_state(room)
 
                 case "next":
-                    if not _require_host(is_host):
+                    if not _require_host(is_host or controller_epoch is not None):
                         await _deny(manager, websocket)
                         continue
+                    if room.phase not in ("result", "timeUp"):
+                        await manager.send(
+                            websocket,
+                            ErrorMessage(
+                                code="invalid_operation",
+                                message="現在の問題を終了してください。",
+                            ),
+                        )
+                        continue
                     room.next_question()
+                    await manager.broadcast_state(room)
+
+                case "controller_toggle":
+                    # スマホ操作の ON/OFF は出題者（投影）だけ。スマホからは送れない
+                    if not is_host:
+                        await _deny(manager, websocket)
+                        continue
+                    reason = controller.toggle(message.enabled, room.phase)
+                    if reason is not None:
+                        await manager.send(
+                            websocket,
+                            ErrorMessage(code="invalid_operation", message=reason),
+                        )
+                        continue
+                    if not message.enabled:
+                        await manager.close_controllers()
                     await manager.broadcast_state(room)
 
     except WebSocketDisconnect:
@@ -328,6 +433,7 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
     finally:
         if is_host:
             manager.hosts.discard(websocket)
+        manager.controllers.discard(websocket)
         if player_id is not None:
             # 同じ player_id で新しい接続に差し替わっている場合は消さない
             if manager.players.get(player_id) is websocket:

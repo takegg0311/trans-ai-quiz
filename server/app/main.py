@@ -28,6 +28,7 @@ from fastapi.staticfiles import StaticFiles
 from .judge.router import router as judge_router
 from .llm.router import router as llm_router
 from .quiz import QUIZ_DATA_DIR, REPO_ROOT, QuizDataError, Question, load_questions
+from .local_controller import LocalController, router as local_controller_router
 from .room import Room
 from .web_static import DistStaticFiles, html_response
 from .ws import ConnectionManager, router as ws_router
@@ -111,7 +112,9 @@ app.state.host_token = HOST_TOKEN
 # ルーム状態はプロセス内のメモリに持つ。--workers は 1 固定であること。
 # 出題データが無い場合はルームを作らない（オンライン版は閉じるため）。
 app.state.room = Room(questions=app.state.questions) if app.state.quiz_error is None else None
-app.state.connections = ConnectionManager()
+# 司会者のスマホ操作の状態。再起動で OFF に戻り、既存の Cookie も無効になる。
+app.state.controller = LocalController()
+app.state.connections = ConnectionManager(app.state.controller)
 
 
 def _require_quiz_data() -> None:
@@ -135,6 +138,7 @@ app.include_router(llm_router)
 app.include_router(judge_router)
 
 app.include_router(ws_router)
+app.include_router(local_controller_router)
 
 
 @app.get("/api/questions")
@@ -160,6 +164,16 @@ async def list_questions() -> list[dict[str, object]]:
     ]
 
 
+def _base_url() -> str:
+    """参加者・スマホに配る URL の基点。"""
+    return f"http://{detect_lan_ip()}:{_current_port()}"
+
+
+# スマホ用 API の router は main.py を import できないので、基点は callable で渡す
+# （テストでは固定の基点を差し込む）
+app.state.controller_base_url = _base_url
+
+
 @app.get("/api/room")
 async def room_info() -> dict[str, object]:
     """参加用 URL を返す。出題者画面が QR を描くために使う。"""
@@ -167,7 +181,7 @@ async def room_info() -> dict[str, object]:
     return {
         "lan_ip": detect_lan_ip(),
         "port": _current_port(),
-        "join_url": f"http://{detect_lan_ip()}:{_current_port()}/player",
+        "join_url": f"{_base_url()}/player",
         "question_count": len(app.state.questions),
     }
 
@@ -194,5 +208,10 @@ if WEB_DIST_DIR.is_dir():
     async def player_page() -> FileResponse:
         _require_quiz_data()
         return html_response(WEB_DIST_DIR / "player.html")
+
+    @app.get("/controller")
+    async def controller_page() -> FileResponse:
+        _require_quiz_data()
+        return html_response(WEB_DIST_DIR / "controller.html")
 
     app.mount("/", DistStaticFiles(directory=WEB_DIST_DIR), name="web")
