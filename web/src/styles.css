@@ -508,6 +508,12 @@ body {
   color: var(--accent);
 }
 
+/* 右の列の下端（右下の「残り N / M」の上）に寄せる。投影の主役は問題文なので、
+   Jev 判定のパラメータは隅に置く */
+.host-side .ai-panel {
+  margin-top: auto;
+}
+
 .ai-panel {
   margin-top: 1.5rem;
   padding: 0.9rem;
@@ -718,7 +724,7 @@ body {
 .cloud-dialog .control { margin: .5rem; }
 /* 大会設定は、スマホ操作と問題の差し替えを横に並べ、縦に収まらなければ本文だけ
    スクロールする（閉じるボタンは常に見える）。 */
-.cloud-dialog-settings { width: min(60rem, 100%); max-width: none; max-height: 100%; display: flex; flex-direction: column; padding: 1.25rem 1.5rem; }
+.cloud-dialog-settings { width: min(60rem, 100%); max-width: none; max-height: calc(100vh - 2rem); max-height: calc(100dvh - 2rem); display: flex; flex-direction: column; padding: 1.25rem 1.5rem; }
 .cloud-dialog-settings h2 { margin: 0 0 .25rem; }
 .cloud-dialog-settings p { margin: .35rem 0; }
 .cloud-dialog-settings .settings-body { flex: 1 1 auto; min-height: 0; overflow-y: auto; display: grid; grid-template-columns: repeat(auto-fit, minmax(20rem, 1fr)); gap: 1rem; align-items: start; }
