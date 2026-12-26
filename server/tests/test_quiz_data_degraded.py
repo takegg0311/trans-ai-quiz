@@ -13,6 +13,7 @@ from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 
 from app.llm.router import router as llm_router
+from app.local_controller import LocalController, router as controller_router
 from app.ws import ConnectionManager, router as ws_router
 
 
@@ -27,7 +28,9 @@ def build_app(*, quiz_error: str | None) -> FastAPI:
     app.state.quiz_error = quiz_error
     app.state.host_token = "test-token"
     app.state.room = None if quiz_error is not None else object()
-    app.state.connections = ConnectionManager()
+    app.state.controller = LocalController()
+    app.state.connections = ConnectionManager(app.state.controller)
+    app.state.controller_base_url = lambda: "http://192.0.2.1:8000"
 
     def require_quiz_data() -> None:
         if app.state.quiz_error is not None:
@@ -40,6 +43,7 @@ def build_app(*, quiz_error: str | None) -> FastAPI:
 
     app.include_router(llm_router)
     app.include_router(ws_router)
+    app.include_router(controller_router)
     return app
 
 
@@ -71,3 +75,9 @@ def test_csv_が壊れていると_ws_接続は閉じられる(degraded: TestCli
 def test_csv_が正常なら_player_は通る() -> None:
     with TestClient(build_app(quiz_error=None)) as client:
         assert client.get("/player").status_code == 200
+
+
+def test_csv_が壊れているとスマホ用_api_は_503(degraded: TestClient) -> None:
+    assert degraded.get("/api/controller/session").status_code == 503
+    assert degraded.post("/api/controller/session", json={"token": "x"}).status_code == 503
+    assert degraded.post("/api/controller/pairing").status_code == 503

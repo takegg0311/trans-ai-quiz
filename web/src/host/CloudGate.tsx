@@ -170,7 +170,8 @@ export function TournamentSettings({ onEnded, phase, paused, open: openProp, onO
       <div className="settings-body">
       {onControllerToggle && <ControllerPanel enabled={controllerEnabled}
         canEnable={phase === undefined || phase === 'idle' || phase === 'result' || phase === 'timeUp'}
-        onToggle={onControllerToggle} />}
+        onToggle={onControllerToggle}
+        requestPairing={() => cloudRequest('/api/controller/pairing', { method: 'POST' })} />}
       <fieldset disabled={replacing}>
         <legend>問題データの差し替え</legend>
         <p>参加者・参加URL・開催期限は変わりません。出題の進行は初期化されます。</p>

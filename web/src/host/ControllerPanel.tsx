@@ -1,24 +1,30 @@
 /**
- * 大会設定の「スマホ操作」欄。TournamentSettings から独立させている
- * （ローカル版の続編で、同じコンポーネントを使えるようにするため）。
+ * 「スマホ操作」欄。クラウド版の大会設定（TournamentSettings）とローカル版の
+ * 設定モーダル（LocalSettings）で共有する。
  *
  * ON にすると、司会者のスマホから進行・正誤判定ができる。スマホは使い捨ての
  * トークンを載せた QR で組み付ける（5 分で失効、1 回だけ使える）。
  */
 import { useEffect, useState } from 'react';
 import QRCode from 'qrcode';
-import { cloudRequest, requireOk } from '../lib/cloud';
+import { requireOk } from '../lib/cloud';
 
 type Props = {
   enabled: boolean;
   /** ON にできるのは出題していないとき（idle / result / timeUp）だけ。OFF はいつでも */
   canEnable: boolean;
   onToggle: (enabled: boolean) => void;
+  /**
+   * ペアリング用の API を呼ぶ。クラウド版は主催者 Cookie（と X-Quiz-Request）、
+   * ローカル版は X-Host-Token と、認証の仕方が違うので呼び出し側が渡す。
+   * 応答は { url, expires_at }。
+   */
+  requestPairing: () => Promise<Response>;
 };
 
 type Pairing = { qr: string; expiresAt: number };
 
-export function ControllerPanel({ enabled, canEnable, onToggle }: Props) {
+export function ControllerPanel({ enabled, canEnable, onToggle, requestPairing }: Props) {
   const [pairing, setPairing] = useState<Pairing | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -32,7 +38,7 @@ export function ControllerPanel({ enabled, canEnable, onToggle }: Props) {
     setBusy(true);
     setError('');
     try {
-      const response = await requireOk(await cloudRequest('/api/controller/pairing', { method: 'POST' }));
+      const response = await requireOk(await requestPairing());
       const { url, expires_at } = await response.json() as { url: string; expires_at: number };
       const qr = await QRCode.toDataURL(url, { width: 320, margin: 1, color: { dark: '#0d1117', light: '#ffffff' } });
       setPairing({ qr, expiresAt: expires_at });

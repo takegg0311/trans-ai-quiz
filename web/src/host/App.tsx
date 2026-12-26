@@ -20,6 +20,7 @@ import { PlayerList } from './PlayerList';
 import { QuestionView } from './QuestionView';
 import { useQuestion } from './useQuestion';
 import { TournamentSettings } from './CloudGate';
+import { LocalSettings } from './LocalSettings';
 import { RoundCompleteDialog } from './RoundCompleteDialog';
 
 /** URL の ?token= から出題者用トークンを取る */
@@ -658,6 +659,10 @@ export function App({ cloud = false, onEnded = () => {} }: { cloud?: boolean; on
       <aside className="host-side">
         {cloud && <TournamentSettings onEnded={onEnded} phase={state?.phase} paused={state?.paused}
           open={settingsOpen} onOpenChange={setSettingsOpen}
+          controllerEnabled={controllerEnabled}
+          onControllerToggle={enabled => send({ type: 'controller_toggle', enabled })} />}
+        {!cloud && <LocalSettings phase={state?.phase} open={settingsOpen} onOpenChange={setSettingsOpen}
+          hostToken={hostToken.current}
           controllerEnabled={controllerEnabled}
           onControllerToggle={enabled => send({ type: 'controller_toggle', enabled })} />}
         <JoinPanel />
