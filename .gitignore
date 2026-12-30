@@ -12,13 +12,13 @@ quiz_data/*
 
 # ただしデータ形式のサンプルとして 1 問だけ追跡する。
 # 除外したディレクトリの中身は再包含できないため、
-# 20260820/ をいったん戻してから中身を除外し直している。
-!quiz_data/questions_example.csv
-!quiz_data/20260820/
-quiz_data/20260820/*
-!quiz_data/20260820/0-20260820.lab
-!quiz_data/20260820/0-20260820.txt
-!quiz_data/20260820/0-20260820.wav
+# example/ をいったん戻してから中身を除外し直している。
+!quiz_data/example/
+quiz_data/example/*
+!quiz_data/example/questions.csv
+!quiz_data/example/0-example.lab
+!quiz_data/example/0-example.txt
+!quiz_data/example/0-example.wav
 
 # 上記データから生成されるため追跡しない
 quiz_data/manifest.json
