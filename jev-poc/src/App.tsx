@@ -56,7 +56,7 @@ export function App() {
           dispatch({
             type: 'loadFailed',
             message:
-              '問題が 1 問もありません。quiz_data に questions.csv を配置してください。',
+              '問題が 1 問もありません。quiz_data のバッチフォルダに questions.csv を配置してください。',
           });
           return;
         }
