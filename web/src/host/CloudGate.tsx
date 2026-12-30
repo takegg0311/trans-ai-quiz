@@ -81,7 +81,7 @@ export function CloudGate() {
           <input type="file" accept=".zip,application/zip" disabled={busy}
             onChange={event => setFile(event.target.files?.[0] ?? null)} />
         </label>
-        <p>ZIPの直下に questions.csv と音声のバッチフォルダを入れてください。開催中の大会への復帰では、時間・ZIPの入力は不要です。</p>
+        <p>ZIPの直下に、questions.csv と音声を入れたバッチフォルダを並べてください。開催中の大会への復帰では、時間・ZIPの入力は不要です。</p>
         <button className="control primary" disabled={busy} type="submit">
           {busy ? '確認しています…' : '認証して開始・復帰'}
         </button>

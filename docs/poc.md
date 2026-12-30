@@ -31,7 +31,9 @@ LLM の予測枠を使う場合は、別のターミナルで server も起動�
 cd server && uv run uvicorn app.main:app --port 8000
 ```
 
-`dev` / `build` は、実行前に `questions.csv` を読んで問題一覧 `manifest.json` を自動生成する。
+`dev` / `build` は、実行前に `quiz_data/questions.csv` を読んで問題一覧 `manifest.json` を自動生成する。
+
+> **新しい構成（バッチフォルダごとの `questions.csv`）には対応していない。** 凍結中のため改修しない。動かすには旧形式の `quiz_data/questions.csv` が要る（[quiz-data.md](quiz-data.md#凍結-poc-は新しい構成に対応していない)）。
 データを追加・削除した際は再実行する。
 
 manifest だけを作り直したい場合:
@@ -80,7 +82,7 @@ VOICEPEAK の読み上げでは `pau` が読点の位置とよく一致するた
 
 ```
 poc/
-├── scripts/build-manifest.ts   questions.csv の検証と manifest.json の生成
+├── scripts/build-manifest.ts   quiz_data/questions.csv（旧形式）の検証と manifest.json の生成
 └── src/
     ├── App.tsx                 画面全体と音声再生の制御
     ├── state/quizMachine.ts    出題サイクルの状態遷移

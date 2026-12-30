@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import csv
+import io
 from pathlib import Path
 
 import pytest
@@ -16,7 +18,25 @@ from app.quiz import (
     seq_width,
 )
 
-HEADER = "batch,seq,text,answer,alt_answers\n"
+HEADER = "seq,text,answer,alt_answers\n"
+
+
+def write_batch_csvs(directory: Path, csv_body: str) -> None:
+    """`batch,seq,text,answer,alt_answers` 形式の行を、バッチごとのフォルダの CSV へ振り分ける。
+
+    テストの記述を行単位で読みやすく保つための補助。batch 列は書き出さない。
+    行の並びと、ファイル内の行番号（ヘッダが 1 行目）は保たれる。
+    """
+    per_batch: dict[str, list[str]] = {}
+    for cells in csv.reader(io.StringIO(csv_body)):
+        if not cells:
+            continue
+        buffer = io.StringIO()
+        csv.writer(buffer, lineterminator="\n").writerow(cells[1:])
+        per_batch.setdefault(cells[0], []).append(buffer.getvalue())
+    for batch, lines in per_batch.items():
+        (directory / batch).mkdir(parents=True, exist_ok=True)
+        (directory / batch / "questions.csv").write_text(HEADER + "".join(lines), encoding="utf-8")
 
 
 def write_quiz_data(
@@ -30,7 +50,7 @@ def write_quiz_data(
     files は `{batch}/{seq}-{batch}.txt` -> 中身 の対応。指定がなければ CSV の
     text をそのまま .txt に書き、wav / lab は空ファイルで用意する。
     """
-    (directory / "questions.csv").write_text(HEADER + csv_body, encoding="utf-8")
+    write_batch_csvs(directory, csv_body)
 
     if files is not None:
         for relative_path, content in files.items():
@@ -98,22 +118,106 @@ def test_別解の空要素は落とされる(tmp_path: Path) -> None:
     assert load_questions(tmp_path)[0].answers == ["答え", "別解1", "別解2"]
 
 
-def test_csv_が無ければエラー(tmp_path: Path) -> None:
+def test_quiz_data_が無ければエラー(tmp_path: Path) -> None:
     with pytest.raises(QuizDataError, match="読み取れませんでした"):
-        load_questions(tmp_path)
+        load_questions(tmp_path / "missing")
 
 
 def test_ヘッダの列が足りなければエラー(tmp_path: Path) -> None:
-    (tmp_path / "questions.csv").write_text("batch,seq,text\n", encoding="utf-8")
+    (tmp_path / "a").mkdir()
+    (tmp_path / "a" / "questions.csv").write_text("seq,text\n", encoding="utf-8")
 
     with pytest.raises(QuizDataError, match="answer, alt_answers がありません"):
+        load_questions(tmp_path)
+
+
+def test_複数のバッチフォルダがまとめて読まれフォルダ名が_batch_になる(tmp_path: Path) -> None:
+    write_quiz_data(tmp_path, "b,0,問題B,答えB,\na,0,問題A,答えA,\na,1,問題A1,答えA1,\n")
+
+    questions = load_questions(tmp_path)
+
+    # フォルダ名の昇順で読む
+    assert [q.id for q in questions] == ["a/0", "a/1", "b/0"]
+    assert [q.batch for q in questions] == ["a", "a", "b"]
+
+
+def test_音声パスはフォルダ名から組み立てられる(tmp_path: Path) -> None:
+    make_question_files(tmp_path, "20260821", 0, "問題")
+    write_quiz_data(tmp_path, "20260821,0,問題,答え,\n")
+
+    assert load_questions(tmp_path)[0].wav == "20260821/0-20260821.wav"
+
+
+def test_直下の_questions_csv_はエラー(tmp_path: Path) -> None:
+    write_quiz_data(tmp_path, "a,0,問題,答え,\n")
+    (tmp_path / "questions.csv").write_text(HEADER, encoding="utf-8")
+
+    with pytest.raises(QuizDataError, match="各バッチフォルダの questions.csv へ移してください"):
+        load_questions(tmp_path)
+
+
+def test_batch_列が残っている_csv_はエラー(tmp_path: Path) -> None:
+    (tmp_path / "a").mkdir()
+    (tmp_path / "a" / "questions.csv").write_text(
+        "batch,seq,text,answer,alt_answers\na,0,問題,答え,\n", encoding="utf-8"
+    )
+
+    with pytest.raises(QuizDataError, match="batch 列を削除してください"):
+        load_questions(tmp_path)
+
+
+def test_csv_が無いサブフォルダは無視される(tmp_path: Path) -> None:
+    (tmp_path / "wip").mkdir()
+    (tmp_path / "wip" / "memo.txt").write_text("作業中", encoding="utf-8")
+    write_quiz_data(tmp_path, "a,0,問題,答え,\n")
+
+    assert [q.id for q in load_questions(tmp_path)] == ["a/0"]
+
+
+def test_どのサブフォルダにも_csv_が無ければエラー(tmp_path: Path) -> None:
+    (tmp_path / "wip").mkdir()
+
+    with pytest.raises(QuizDataError, match="バッチフォルダがありません"):
+        load_questions(tmp_path)
+
+
+def test_0_バイトの_csv_はエラー(tmp_path: Path) -> None:
+    write_quiz_data(tmp_path, "a,0,問題,答え,\n")
+    (tmp_path / "b").mkdir()
+    (tmp_path / "b" / "questions.csv").write_bytes(b"")
+
+    with pytest.raises(QuizDataError, match="b/questions.csv が空です"):
+        load_questions(tmp_path)
+
+
+def test_ヘッダだけの_csv_は他に問題があれば通る(tmp_path: Path) -> None:
+    write_quiz_data(tmp_path, "a,0,問題,答え,\n")
+    (tmp_path / "b").mkdir()
+    (tmp_path / "b" / "questions.csv").write_text(HEADER, encoding="utf-8")
+
+    assert [q.id for q in load_questions(tmp_path)] == ["a/0"]
+
+
+def test_ドット始まりのフォルダは無視される(tmp_path: Path) -> None:
+    write_quiz_data(tmp_path, "a,0,問題,答え,\n.hidden,0,隠し,答え,\n")
+
+    assert [q.id for q in load_questions(tmp_path)] == ["a/0"]
+
+
+def test_2_階層目にだけ_csv_があれば案内が出る(tmp_path: Path) -> None:
+    write_quiz_data(tmp_path, "a,0,問題,答え,\n")
+    nested = tmp_path / "outer"
+    nested.mkdir()
+    (tmp_path / "a").rename(nested / "a")
+
+    with pytest.raises(QuizDataError, match="バッチフォルダを直接置いてください"):
         load_questions(tmp_path)
 
 
 def test_必須列が空ならエラー(tmp_path: Path) -> None:
     write_quiz_data(tmp_path, "20260820,0,,答え,\n")
 
-    with pytest.raises(QuizDataError, match="2 行目: text が空です"):
+    with pytest.raises(QuizDataError, match="20260820/questions.csv 2 行目: text が空です"):
         load_questions(tmp_path)
 
 
@@ -218,7 +322,9 @@ def test_id_が重複すればエラー(tmp_path: Path) -> None:
 
 
 def test_出題可能な問題が_0_問ならエラー(tmp_path: Path) -> None:
-    write_quiz_data(tmp_path, "")
+    # ヘッダだけの CSV しか無ければ全体で 0 問になる
+    (tmp_path / "a").mkdir()
+    (tmp_path / "a" / "questions.csv").write_text(HEADER, encoding="utf-8")
 
     with pytest.raises(QuizDataError, match="出題可能な問題がありません"):
         load_questions(tmp_path)
@@ -233,14 +339,14 @@ def test_空行は読み飛ばす(tmp_path: Path) -> None:
 
 def test_エラーは行番号つきでまとめて報告される(tmp_path: Path) -> None:
     make_question_files(tmp_path, "20260820", 0, "問題")
-    write_quiz_data(tmp_path, "20260820,0,問題,答え,\n,1,問題2,答え2,\n20260820,xyz,問題3,答え3,\n")
+    write_quiz_data(tmp_path, "20260820,0,問題,答え,\n20260820,1,,答え2,\n20260820,xyz,問題3,答え3,\n")
 
     with pytest.raises(QuizDataError) as error:
         load_questions(tmp_path)
 
     message = str(error.value)
-    assert "3 行目: batch が空です" in message
-    assert "4 行目: seq は 0 以上の整数" in message
+    assert "20260820/questions.csv 3 行目: text が空です" in message
+    assert "20260820/questions.csv 4 行目: seq は 0 以上の整数" in message
 
 
 def make_questions(count: int) -> list[Question]:

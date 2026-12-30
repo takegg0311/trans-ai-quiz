@@ -38,7 +38,7 @@ cd server && uv sync && uv run uvicorn app.main:app --host 0.0.0.0 --port 8000
 - **参加者**は QR を読み取り、名前を入力して参加する
 - 参加後でも、回答者画面の右上のボタンから名前を変更できる（入力ミスや端末の引き継ぎ向け）
 
-`questions.csv` の検証に失敗した場合、サーバは起動するが**オンライン版は使えない**（`/host` `/player` `/controller` `/ws` `/api/controller/*` が 503 を返す）。
+各バッチフォルダの `questions.csv` の検証に失敗した場合、サーバは起動するが**オンライン版は使えない**（`/host` `/player` `/controller` `/ws` `/api/controller/*` が 503 を返す）。
 どの行が問題かを起動時に表示するので、直してから再度起動する。
 
 サーバ自体を起動させるのは、[LLM 中継](llm.md)が出題データに依存しないため。
@@ -380,7 +380,7 @@ AI_READING_ENDED_DELAY_MS=0 uv run uvicorn app.main:app --host 0.0.0.0 --port 80
 server/
 ├── app/
 │   ├── main.py       FastAPI アプリ・静的配信・LAN IP の解決
-│   ├── quiz.py       questions.csv の読み込みと検証・出題の抽選
+│   ├── quiz.py       バッチフォルダごとの questions.csv の読み込みと検証・出題の抽選
 │   ├── protocol.py   WebSocket メッセージの定義（web/src/protocol.ts と対）
 │   ├── room.py       ルーム状態機械。早押し判定の本体
 │   ├── controller.py       スマホ接続の保存先に依らない規則（両版で共有）

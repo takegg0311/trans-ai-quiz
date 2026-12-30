@@ -23,7 +23,7 @@ from websockets.asyncio.client import connect
 def test_zip() -> bytes:
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w") as archive:
-        archive.writestr("questions.csv", "batch,seq,text,answer,alt_answers\nverify,0,日本で一番高い山は何でしょう？,富士山,\nverify,1,日本の首都はどこでしょう？,東京,\n")
+        archive.writestr("verify/questions.csv", "seq,text,answer,alt_answers\n0,日本で一番高い山は何でしょう？,富士山,\n1,日本の首都はどこでしょう？,東京,\n")
     return buffer.getvalue()
 
 
