@@ -246,3 +246,25 @@ describe('端のケース', () => {
     expect(visibleLength(alignment, 10)).toBe([...text].length);
   });
 });
+
+describe('複数パートのチャンクの内部に読まない文字がある場合', () => {
+  it('区間の境目の空白は前のパートの末尾へ寄る', () => {
+    const text = 'あいう えおか？';
+    const alignment = buildAlignment(
+      text,
+      makeLab([
+        [0.2, 1.2],
+        [1.4, 2.4],
+      ]),
+    );
+    expect(alignment.chunks).toHaveLength(1);
+    expect(alignment.chunks[0]!.parts.map((p) => [p.charStart, p.charEnd])).toEqual([
+      [0, 4],
+      [4, 8],
+    ]);
+    // 1 つ目のパートの終わりと、パート間の無音中は 4 文字（空白まで）
+    expect(visibleLength(alignment, 1.2)).toBe(4);
+    expect(visibleLength(alignment, 1.3)).toBe(4);
+    expect(visibleLength(alignment, 10)).toBe(8);
+  });
+});
