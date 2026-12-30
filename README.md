@@ -61,16 +61,15 @@ npm workspaces 構成のため、リポジトリルートで実行する。
 
 ## クイズ問題 - `quiz_data/`
 
-オンライン版・`jev-poc`・凍結 `poc/` では、クイズ問題 `quiz_data/questions.csv` が最低 1 問必要（`llm-poc` は不要）。
+オンライン版・`jev-poc`・凍結 `poc/` では、クイズ問題 `quiz_data/{バッチ名}/questions.csv` が最低 1 問必要（`llm-poc` は不要）。
 無い場合もサーバは起動するが、オンライン版の `/host` `/player` `/ws` は 503 になる。
 
-```bash
-cp quiz_data/questions_example.csv quiz_data/questions.csv
-```
+リポジトリには `quiz_data/example/` に 1 問のサンプルが入っており、取得したままで動く。
+問題を足すときは、`quiz_data/` の下にバッチ名のフォルダを作り、その中に `questions.csv` を置く。
 
 さらに、VOICEPEAKからデータ（`.wav` / `.txt` / `.lab`）を出力することで、音声読み上げを行い、音声に同期して問題文を表示することが出来る。
 
-VOICEPEAKデータが無い場合も、`quiz_data/questions.csv` に行を足すだけで出題できる（読み上げなし・1 文字ずつ等速の文字送りになる）。
+VOICEPEAKデータが無い場合も、バッチフォルダの `questions.csv` に行を足すだけで出題できる（読み上げなし・1 文字ずつ等速の文字送りになる）。
 
 問題データの形式は [docs/quiz-data.md](docs/quiz-data.md)。
 

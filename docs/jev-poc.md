@@ -29,7 +29,7 @@ cd server && uv run uvicorn app.main:app --port 8000
 npm run dev -w jev-poc
 ```
 
-`dev` / `build` は、実行前に `questions.csv` を読んで `quiz_data/manifest.jev-poc.json` を生成する。
+`dev` / `build` は、実行前に `quiz_data/{バッチ名}/questions.csv` をまとめて読んで `quiz_data/manifest.jev-poc.json` を生成する（構成は [quiz-data.md](quiz-data.md)）。
 凍結 `poc/` の `manifest.json` とは出力先が違う。
 
 ## 操作
