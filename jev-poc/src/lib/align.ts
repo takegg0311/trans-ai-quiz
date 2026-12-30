@@ -5,15 +5,22 @@
  * ブラウザ内で形態素解析なしに厳密なアライメントは解けないため、次の方式を採る:
  *
  *   1. .lab の無音（pau）で音声を発話チャンクに分割する
- *   2. .txt を読点・句点で同数のチャンクに分割し、順に対応付ける
+ *   2. .txt を読点・句点（強い区切り）と括弧・中黒（弱い区切り）で同数のチャンクに分割し、順に対応付ける
  *   3. チャンク内部は、そのチャンクの時間幅に対する経過時間の比例配分で文字を送る
  *
  * pau は問題文の読点位置とよく一致するため、チャンク境界では表示が実際の読みに追従する。
+ * VOICEPEAK は括弧の前後にも読点より長い無音を入れることがある。括弧を区切りに
+ * 加えないと、その無音が「長い pau」として誤った位置の境界に選ばれ、表示が音声より
+ * 大きく先行する。そこで、開き括弧の直前と、閉じ括弧・中黒の直後も弱い区切りとして扱う。
+ *
+ * 括弧・中黒・句読点・空白は読まないので、チャンク内部の文字送りでは重み 0 とし、
+ * 開き括弧は直後の文字、それ以外は直前の文字と同時に表示する（AlignedPart.shownAt）。
  *
  * ただし pau は読点位置だけでなく文中の息継ぎにも現れるため、1. と 2. の個数は
  * しばしば一致しない。そのまま先頭から対応付けると読点でない pau が境界として
  * 採用され、表示が音声から大きくずれる。そこで数が合わない場合は、多い側を
  * 少ない側の個数へ統合してから対応付ける（mergeSegments / mergeTextChunks を参照）。
+ * 文字側を統合するときは、弱い区切りを先に消し、強い区切りは最後まで残す。
  *
  * より高精度な方式（読み仮名を付与して音素列とアライメント）へ差し替えられるよう、
  * 同期ロジックはこのモジュールに閉じ込めてある。外部へ公開するのは buildAlignment と
@@ -21,8 +28,21 @@
  */
 import type { LabFile, SpeechSegment } from './lab';
 
-/** チャンク境界とみなす文字。VOICEPEAK の読み上げはこれらの位置で pau が入りやすい */
+/** 強い区切りの文字。VOICEPEAK の読み上げはこれらの位置で pau が入りやすい */
 const CHUNK_DELIMITERS = /[、。，．？！?!]/;
+
+/** 開き括弧。直前を弱い区切りとし、表示は直後の文字と同時にする */
+const OPEN_BRACKETS = /[「『（(]/;
+
+/** 閉じ括弧と中黒。直後を弱い区切りとする */
+const WEAK_AFTER = /[」』）)・]/;
+
+/** 読まない文字（括弧・中黒・句読点・空白）。文字送りの重みを 0 にする */
+const SILENT_CHARS = /[「」『』（）()・、。，．？！?!\s]/;
+
+function weightOf(char: string): number {
+  return SILENT_CHARS.test(char) ? 0 : 1;
+}
 
 /**
  * チャンク内部の 1 発話区間。統合で 1 チャンクにまとめた pau 区切りの単位で、
@@ -37,6 +57,12 @@ type AlignedPart = {
   charStart: number;
   /** 問題文全体における、この区間終了時点の表示済み文字数 */
   charEnd: number;
+  /**
+   * 重み付きの文字送りの表。読まない文字（重み 0）に発話時間を配分しないために持つ。
+   * 重み付きの進み u（0〜重みの総和）のとき、この区間内で表示済みの文字数が shownAt[u]。
+   * 無いときは、区間内の全文字を同じ重さで均等に送る（音声なし問題や退避経路）。
+   */
+  shownAt?: number[];
 };
 
 /** 対応付けられた 1 チャンク分の情報 */
@@ -62,24 +88,65 @@ export type Alignment = {
   chunks: AlignedChunk[];
 };
 
+/** 文字側のチャンク。strong は、このチャンクの直後の区切りが強い（読点・句点）かどうか */
+type TextChunk = { text: string; strong: boolean };
+
+function isSilentOnly(text: string): boolean {
+  return [...text].every((char) => weightOf(char) === 0);
+}
+
+function isOpenBracketsOnly(text: string): boolean {
+  return [...text].every((char) => OPEN_BRACKETS.test(char));
+}
+
 /**
- * 問題文を区切り文字で分割する。区切り文字は直前のチャンクへ含める
- * （「〜ですが、」までで 1 チャンクとしたいため）。
+ * 問題文を区切り文字で分割する。
+ *
+ * 強い区切り（読点・句点）と閉じ括弧・中黒は直前のチャンクへ含め（「〜ですが、」までで
+ * 1 チャンクとしたいため）、開き括弧は直後のチャンクの先頭に置く。
+ * 重み 0 の文字だけのチャンクは音声の区間に割り当てられないため、隣へ寄せる
+ * （開き括弧だけなら後ろ、それ以外は前。寄せ先が無ければ反対側）。
  */
-function splitTextIntoChunks(text: string): string[] {
-  const chunks: string[] = [];
+function splitTextIntoChunks(text: string): TextChunk[] {
+  const chunks: TextChunk[] = [];
   let current = '';
 
   for (const char of text) {
+    if (OPEN_BRACKETS.test(char) && current !== '') {
+      chunks.push({ text: current, strong: false });
+      current = '';
+    }
     current += char;
     if (CHUNK_DELIMITERS.test(char)) {
-      chunks.push(current);
+      chunks.push({ text: current, strong: true });
+      current = '';
+    } else if (WEAK_AFTER.test(char)) {
+      chunks.push({ text: current, strong: false });
       current = '';
     }
   }
-  if (current !== '') chunks.push(current);
+  if (current !== '') chunks.push({ text: current, strong: true });
 
-  return chunks.filter((chunk) => chunk.trim() !== '');
+  // 寄せた結果、強い区切りを含むチャンクは強い区切りとして扱う
+  while (chunks.length > 1) {
+    const index = chunks.findIndex((chunk) => isSilentOnly(chunk.text));
+    if (index < 0) break;
+
+    const target = isOpenBracketsOnly(chunks[index]!.text)
+      ? index + 1 < chunks.length
+        ? index + 1
+        : index - 1
+      : index > 0
+        ? index - 1
+        : index + 1;
+    const [first, second] = target < index ? [target, index] : [index, target];
+    chunks.splice(first, 2, {
+      text: chunks[first]!.text + chunks[second]!.text,
+      strong: chunks[first]!.strong || chunks[second]!.strong,
+    });
+  }
+
+  return chunks;
 }
 
 /**
@@ -135,31 +202,38 @@ function mergeSegments(segments: SpeechSegment[], targetCount: number): SpeechSe
 /**
  * 文字チャンクを targetCount 個へ統合する。
  *
- * 音声側の区間のほうが少ない場合に使う。どの読点が pau になっていないかは
- * 文字列からは判断できないため、文字数の均等さを手掛かりに、結合しても
- * 最も偏りが小さくなる位置から順に隣接チャンクをまとめる。
+ * 音声側の区間のほうが少ない場合に使う。どの区切りが pau になっていないかは
+ * 文字列からは判断できないが、括弧は読点より pau にならないことが多いため、
+ * 弱い区切りを先に統合し、強い区切りは弱い区切りがなくなってから統合する。
+ * 同じ強さの中では、文字数の均等さを手掛かりに、結合しても最も偏りが小さくなる
+ * （結合後が最短の）隣接ペアから順にまとめる。
  */
-function mergeTextChunks(textChunks: string[], targetCount: number): string[] {
-  if (textChunks.length <= targetCount) return textChunks;
-
+function mergeTextChunks(textChunks: TextChunk[], targetCount: number): string[] {
   const merged = [...textChunks];
+
   while (merged.length > targetCount) {
+    // 弱い区切りが残っていれば、その中から選ぶ
+    const hasWeak = merged.slice(0, -1).some((chunk) => !chunk.strong);
     let bestIndex = 0;
     let bestLength = Infinity;
 
-    // 結合後がいちばん短くなる隣接ペアを選ぶ
     for (let i = 0; i + 1 < merged.length; i += 1) {
-      const length = [...merged[i]!].length + [...merged[i + 1]!].length;
+      if (hasWeak && merged[i]!.strong) continue;
+      const length = [...merged[i]!.text].length + [...merged[i + 1]!.text].length;
       if (length < bestLength) {
         bestLength = length;
         bestIndex = i;
       }
     }
 
-    merged.splice(bestIndex, 2, merged[bestIndex]! + merged[bestIndex + 1]!);
+    merged.splice(bestIndex, 2, {
+      text: merged[bestIndex]!.text + merged[bestIndex + 1]!.text,
+      // 結合後の直後の区切りは、後ろのチャンクのものを引き継ぐ
+      strong: merged[bestIndex + 1]!.strong,
+    });
   }
 
-  return merged;
+  return merged.map((chunk) => chunk.text);
 }
 
 /**
@@ -201,7 +275,8 @@ export function buildAlignment(text: string, lab: LabFile): Alignment {
 
   for (let i = 0; i < pairCount; i += 1) {
     const parts = pairedSegments[i]!;
-    const charCount = [...pairedTextChunks[i]!].length;
+    const chunkText = pairedTextChunks[i]!;
+    const charCount = [...chunkText].length;
     const charEnd = charCursor + charCount;
 
     chunks.push({
@@ -209,7 +284,7 @@ export function buildAlignment(text: string, lab: LabFile): Alignment {
       end: parts.at(-1)!.end,
       charStart: charCursor,
       charEnd,
-      parts: distributeChars(parts, charCursor, charCount),
+      parts: distributeChars(parts, charCursor, chunkText),
     });
     charCursor = charEnd;
   }
@@ -218,37 +293,76 @@ export function buildAlignment(text: string, lab: LabFile): Alignment {
 }
 
 /**
- * チャンクの文字数を、内部の発話区間へ配分する。
+ * チャンクの文字を、内部の発話区間へ配分する。
  *
  * 配分は各区間の発話時間の比で行う（無音は含めない）。区間をまたぐ長さの
  * 偏りを吸収するためで、均等に割ると、短く発話される区間で文字が先行する。
+ * 読まない文字（重み 0）は時間を配分せず、開き括弧は直後の文字、それ以外は
+ * 直前の文字と同じ区間に入れる。
  *
- * 端数は切り捨てで積み上げ、最後の区間へ寄せる。文字数の総和は必ず charCount に一致する。
+ * 端数は切り捨てで積み上げ、最後の区間へ寄せる。文字数の総和は必ずチャンクの文字数に一致する。
  */
-function distributeChars(
-  parts: SpeechSegment[],
-  charStart: number,
-  charCount: number,
-): AlignedPart[] {
+function distributeChars(parts: SpeechSegment[], charStart: number, text: string): AlignedPart[] {
+  const chars = [...text];
+  const weights = chars.map(weightOf);
+  const totalWeight = weights.reduce((sum, weight) => sum + weight, 0);
   const totalSpeech = parts.reduce((sum, part) => sum + (part.end - part.start), 0);
   const aligned: AlignedPart[] = [];
   let cursor = charStart;
   let consumed = 0;
+  // 重みで配分する場合の、これまでに配った重みと、次に読む文字の位置
+  let consumedWeight = 0;
+  let position = 0;
 
   parts.forEach((part, index) => {
     const isLast = index === parts.length - 1;
     // 発話時間が 0 の異常データでは均等割りへ退避する
     const ratio = totalSpeech > 0 ? (part.end - part.start) / totalSpeech : 1 / parts.length;
-    const count = isLast ? charCount - consumed : Math.floor(charCount * ratio);
 
+    if (totalWeight === 0) {
+      // 全文字が読まない文字: 重みでは配分できないので、文字数で均等に配分する
+      const count = isLast ? chars.length - consumed : Math.floor(chars.length * ratio);
+      aligned.push({ start: part.start, end: part.end, charStart: cursor, charEnd: cursor + count });
+      cursor += count;
+      consumed += count;
+      return;
+    }
+
+    const targetWeight = isLast
+      ? totalWeight
+      : consumedWeight + Math.floor(totalWeight * ratio);
+    const first = position;
+    const shownAt = [0];
+    while (position < chars.length) {
+      const weight = weights[position]!;
+      if (isLast || consumedWeight < targetWeight) {
+        position += 1;
+        consumedWeight += weight;
+        if (weight > 0) {
+          shownAt.push(position - first);
+        } else if (shownAt.length > 1 && !OPEN_BRACKETS.test(chars[position - 1]!)) {
+          // 直前の文字と同時に表示する文字
+          shownAt[shownAt.length - 1] = position - first;
+        }
+      } else if (weight === 0 && !OPEN_BRACKETS.test(chars[position]!)) {
+        // 直前の文字と同時に表示する文字
+        position += 1;
+        shownAt[shownAt.length - 1] = position - first;
+      } else {
+        break;
+      }
+    }
+
+    // 重み付きの進み u のとき、u 番目の重みのある文字（とそれに続く読まない文字）まで表示する。
+    // 区間に重みのある文字が無ければ、均等計算に任せる
     aligned.push({
       start: part.start,
       end: part.end,
       charStart: cursor,
-      charEnd: cursor + count,
+      charEnd: cursor + (position - first),
+      ...(shownAt.length > 1 ? { shownAt } : {}),
     });
-    cursor += count;
-    consumed += count;
+    cursor += position - first;
   });
 
   return aligned;
@@ -287,6 +401,11 @@ export function visibleLength(alignment: Alignment, currentTime: number): number
       if (span <= 0) return part.charEnd;
 
       const progress = (currentTime - part.start) / span;
+      if (part.shownAt !== undefined) {
+        // 重み付き: 読まない文字は時間を使わず、隣の文字と同時に出る
+        const units = Math.floor(progress * (part.shownAt.length - 1));
+        return part.charStart + part.shownAt[units]!;
+      }
       const charCount = part.charEnd - part.charStart;
       return part.charStart + Math.floor(progress * charCount);
     }

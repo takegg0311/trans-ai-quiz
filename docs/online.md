@@ -393,7 +393,7 @@ web/
 └── src/
     ├── protocol.ts             server/app/protocol.py と対にする型
     ├── lib/
-    │   ├── lab.ts / align.ts   PoC からコピー（音声と問題文の同期）
+    │   ├── lab.ts / align.ts   PoC から派生（音声と問題文の同期）
     │   ├── sound.ts            ジングル SE
     │   ├── useConnection.ts    WebSocket 接続と再接続
     │   ├── useWakeLock.ts      スマホの画面ロック防止
