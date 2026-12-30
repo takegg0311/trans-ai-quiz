@@ -323,7 +323,7 @@ function hasNestedCsv(quizDataDir: string): boolean {
 export function collectEntries(quizDataDir: string): ManifestEntry[] {
   if (existsSync(join(quizDataDir, CSV_NAME))) {
     throw new Error(
-      `${join(quizDataDir, CSV_NAME)} は読み込めません。` +
+      `quiz_data 直下の ${CSV_NAME} は読み込めません。` +
         '各バッチフォルダの questions.csv へ移してください' +
         '（batch 列を削除し、フォルダ名を batch にします）。',
     );
@@ -335,12 +335,12 @@ export function collectEntries(quizDataDir: string): ManifestEntry[] {
       throw new Error(
         'バッチフォルダを直接置いてください' +
           '（1 つ上のフォルダごと圧縮・配置していませんか）。' +
-          `${CSV_NAME} は ${quizDataDir} 直下のフォルダの中に必要です。`,
+          `${CSV_NAME} は quiz_data 直下のフォルダ（バッチフォルダ）の中に必要です。`,
       );
     }
     throw new Error(
       `${CSV_NAME} を持つバッチフォルダがありません。` +
-        `${quizDataDir}/<バッチ名>/${CSV_NAME} を配置してください。`,
+        `<バッチ名>/${CSV_NAME} を配置してください。`,
     );
   }
 

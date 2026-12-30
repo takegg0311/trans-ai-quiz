@@ -390,7 +390,7 @@ def load_questions(quiz_data_dir: Path | None = None) -> list[Question]:
 
     if not directory.is_dir():
         raise QuizDataError(
-            f"{directory} を読み取れませんでした。"
+            "quiz_data フォルダを読み取れませんでした。"
             "バッチフォルダごとに questions.csv を配置してください。"
         )
 
@@ -398,7 +398,7 @@ def load_questions(quiz_data_dir: Path | None = None) -> list[Question]:
     # 読み飛ばさずエラーにする
     if (directory / CSV_NAME).exists():
         raise QuizDataError(
-            f"{directory / CSV_NAME} は読み込めません。"
+            f"quiz_data 直下の {CSV_NAME} は読み込めません。"
             "各バッチフォルダの questions.csv へ移してください"
             "（batch 列を削除し、フォルダ名を batch にします）。"
         )
@@ -409,11 +409,11 @@ def load_questions(quiz_data_dir: Path | None = None) -> list[Question]:
             raise QuizDataError(
                 "バッチフォルダを直接置いてください"
                 "（1 つ上のフォルダごと圧縮・配置していませんか）。"
-                f"{CSV_NAME} は {directory} 直下のフォルダの中に必要です。"
+                f"{CSV_NAME} は quiz_data 直下のフォルダ（バッチフォルダ）の中に必要です。"
             )
         raise QuizDataError(
             f"{CSV_NAME} を持つバッチフォルダがありません。"
-            f"{directory}/<バッチ名>/{CSV_NAME} を配置してください。"
+            f"<バッチ名>/{CSV_NAME} を配置してください。"
         )
 
     errors: list[str] = []

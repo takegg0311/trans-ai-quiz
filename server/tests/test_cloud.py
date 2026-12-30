@@ -131,8 +131,16 @@ def test_zip_ドット始まりのフォルダは文字制限の対象外で無�
 
 
 def test_zip_2階層目だけに_csv_があれば案内が出る() -> None:
-    with pytest.raises(QuizDataError, match="バッチフォルダを直接置いて"):
+    with pytest.raises(QuizDataError, match="バッチフォルダを直接置いて") as error:
         validate(folder_zip({"quiz_data/a/questions.csv": ONE_ROW}))
+    # 主催者画面へ返る文言に、サーバの一時展開先のパスが入らない
+    assert "/tmp" not in str(error.value) and "quiz-validate" not in str(error.value)
+
+
+def test_zip_バッチフォルダが無い_zip_のエラーにパスが入らない() -> None:
+    with pytest.raises(QuizDataError, match="バッチフォルダがありません") as error:
+        validate(folder_zip({"readme.txt": "x"}))
+    assert "/tmp" not in str(error.value) and "quiz-validate" not in str(error.value)
 
 
 def test_zip_batch_列が残っていればエラー() -> None:
