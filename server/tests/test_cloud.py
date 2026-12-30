@@ -62,7 +62,7 @@ class MemoryObjects:
 def archive(batch: Any="csvonly", files: Any=None) -> Any:
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w") as output:
-        output.writestr("questions.csv", f"batch,seq,text,answer,alt_answers\n{batch},0,問題です,答え,\n{batch},1,次の問題,次の答え,\n")
+        output.writestr(f"{batch}/questions.csv", "seq,text,answer,alt_answers\n0,問題です,答え,\n1,次の問題,次の答え,\n")
         for key, value in (files or {}).items():
             output.writestr(key, value)
     return buffer.getvalue()
@@ -84,11 +84,60 @@ def test_zip_paths_and_partial_audio() -> None:
     with pytest.raises(QuizDataError):
         validate(b"not a zip")
     with pytest.raises(QuizDataError):
-        validate(archive(batch="a" * 150000))
+        validate(archive(batch="a" * 65))
     info = zipfile.ZipInfo("symlink")
     info.external_attr = 0o120777 << 16
     with pytest.raises(QuizDataError):
         validate(archive(files={info: "questions.csv"}))
+
+
+def folder_zip(files: Any) -> Any:
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as output:
+        for key, value in files.items():
+            output.writestr(key, value)
+    return buffer.getvalue()
+
+
+ONE_ROW = "seq,text,answer,alt_answers\n0,問題,答え,\n"
+
+
+def test_zip_複数のバッチフォルダが検証を通る() -> None:
+    questions = validate(folder_zip({"a/questions.csv": ONE_ROW, "b/questions.csv": ONE_ROW}))
+    assert sorted(q.id for q in questions) == ["a/0", "b/0"]
+
+
+def test_zip_ルートの_questions_csv_はエラー() -> None:
+    with pytest.raises(QuizDataError, match="ルートに questions.csv は置けません"):
+        validate(folder_zip({"questions.csv": ONE_ROW, "a/questions.csv": ONE_ROW}))
+
+
+def test_zip_複数フォルダの合計が_2000_問を超えるとエラー() -> None:
+    rows = "".join(f"{i},問題{i},答え,\n" for i in range(1001))
+    body = "seq,text,answer,alt_answers\n" + rows
+    with pytest.raises(QuizDataError, match="2000問以下"):
+        validate(folder_zip({"a/questions.csv": body, "b/questions.csv": body}))
+
+
+@pytest.mark.parametrize("name", ["日本語", "a b", "a" * 65, "a.b"])
+def test_zip_バッチフォルダ名の文字制限(name: str) -> None:
+    with pytest.raises(QuizDataError, match="batch フォルダ名"):
+        validate(folder_zip({f"{name}/questions.csv": ONE_ROW}))
+
+
+def test_zip_ドット始まりのフォルダは文字制限の対象外で無視される() -> None:
+    questions = validate(folder_zip({".hidden/questions.csv": ONE_ROW, "a/questions.csv": ONE_ROW}))
+    assert [q.id for q in questions] == ["a/0"]
+
+
+def test_zip_2階層目だけに_csv_があれば案内が出る() -> None:
+    with pytest.raises(QuizDataError, match="バッチフォルダを直接置いて"):
+        validate(folder_zip({"quiz_data/a/questions.csv": ONE_ROW}))
+
+
+def test_zip_batch_列が残っていればエラー() -> None:
+    with pytest.raises(QuizDataError, match="batch 列"):
+        validate(folder_zip({"a/questions.csv": "batch,seq,text,answer,alt_answers\na,0,問題,答え,\n"}))
 
 
 def test_atomic_start_restore_and_failed_save(environment: Any) -> None:
@@ -508,8 +557,8 @@ def test_cloud_websocket_rejoin_rejects_after_connection_takeover(environment: A
 def archive_of(batch: Any, count: int, text: str, files: Any = None) -> Any:
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w") as output:
-        rows = "".join(f"{batch},{i},{text}{i},答え{i},\n" for i in range(count))
-        output.writestr("questions.csv", "batch,seq,text,answer,alt_answers\n" + rows)
+        rows = "".join(f"{i},{text}{i},答え{i},\n" for i in range(count))
+        output.writestr(f"{batch}/questions.csv", "seq,text,answer,alt_answers\n" + rows)
         for key, value in (files or {}).items():
             output.writestr(key, value)
     return buffer.getvalue()

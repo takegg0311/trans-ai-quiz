@@ -1,4 +1,4 @@
-"""quiz_data/questions.csv の読み込みと検証。
+"""quiz_data/{batch}/questions.csv の読み込みと検証。
 
 PoC は poc/scripts/build-manifest.ts で CSV を manifest.json へ変換していたが、
 それはバックエンドを持たずブラウザから CSV を解決できなかったための方式である。
@@ -36,7 +36,10 @@ DEFAULT_CHAR_INTERVAL_MS = 120
 # alt_answers 列の区切り文字
 ALT_ANSWER_SEPARATOR = "|"
 
-CSV_COLUMNS = ("batch", "seq", "text", "answer", "alt_answers")
+# batch 列は無い。CSV が置かれたフォルダ名が batch になる。
+CSV_COLUMNS = ("seq", "text", "answer", "alt_answers")
+
+CSV_NAME = "questions.csv"
 
 # quiz_data はリポジトリルートに置き、PoC と共有している
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -209,17 +212,17 @@ def _probe_width(
 
 
 def _validate_row(
-    row: dict[str, str], line_number: int, quiz_data_dir: Path, width: int
+    row: dict[str, str], batch: str, line_number: int, quiz_data_dir: Path, width: int
 ) -> _RowError:
     """1 行を検証して Question にする。問題があれば理由を messages へ積む。
 
-    width はバッチ内の連番のゼロ埋め桁数。バッチ全体を見ないと決まらないため
-    呼び出し側から渡す。
+    batch は CSV が置かれたフォルダ名。width はバッチ内の連番のゼロ埋め桁数で、
+    バッチ全体を見ないと決まらないため呼び出し側から渡す。
     """
-    label = f"{line_number} 行目"
+    label = f"{batch}/{CSV_NAME} {line_number} 行目"
     result = _RowError()
 
-    for column in ("batch", "seq", "text", "answer"):
+    for column in ("seq", "text", "answer"):
         if row[column] == "":
             result.messages.append(f"{label}: {column} が空です。")
 
@@ -242,8 +245,8 @@ def _validate_row(
     if result.messages or seq is None:
         return result
 
-    question_id = f"{row['batch']}/{seq}"
-    paths, missing = _find_audio_paths(row["batch"], seq, quiz_data_dir, width)
+    question_id = f"{batch}/{seq}"
+    paths, missing = _find_audio_paths(batch, seq, quiz_data_dir, width)
 
     # 一部だけある場合はファイルの置き忘れ・置き間違いとして止める。
     # ここを黙って音声なしへ倒すと、音声を用意したはずの問題が無音で
@@ -273,7 +276,7 @@ def _validate_row(
     # paths が空なら音声なし問題。CSV の text だけで出題する。
     result.entry = Question(
         id=question_id,
-        batch=row["batch"],
+        batch=batch,
         seq=seq,
         wav=paths.get(".wav"),
         txt=paths.get(".txt"),
@@ -284,21 +287,46 @@ def _validate_row(
     return result
 
 
-def load_questions(quiz_data_dir: Path | None = None) -> list[Question]:
-    """questions.csv を読んで検証し、出題可能な問題一覧を返す。
+def batch_folders(directory: Path) -> list[Path]:
+    """読み込み対象のバッチフォルダを、フォルダ名の昇順で返す。
 
-    検証に失敗した場合は QuizDataError を送出する。
+    quiz_data 直下のサブフォルダ 1 階層だけを見て、questions.csv があるものを対象にする。
+    `.` で始まるフォルダは飛ばす。questions.csv が無いフォルダは作業中などとみなして
+    黙って飛ばす。ZIP の検査（cloud/archive.py）も同じ集合を使う。
     """
-    directory = quiz_data_dir if quiz_data_dir is not None else QUIZ_DATA_DIR
-    csv_path = directory / "questions.csv"
+    return sorted(
+        (
+            child
+            for child in directory.iterdir()
+            if child.is_dir() and not child.name.startswith(".") and (child / CSV_NAME).is_file()
+        ),
+        key=lambda child: child.name,
+    )
 
+
+def _has_nested_csv(directory: Path) -> bool:
+    """2 階層目（`{a}/{b}/questions.csv`）に CSV があるか。案内文を出し分けるためだけに使う。"""
+    for child in directory.iterdir():
+        if not child.is_dir() or child.name.startswith("."):
+            continue
+        for grandchild in child.iterdir():
+            if grandchild.is_dir() and (grandchild / CSV_NAME).is_file():
+                return True
+    return False
+
+
+def _read_batch_rows(
+    csv_path: Path, batch: str
+) -> tuple[list[tuple[int, dict[str, str]]], int]:
+    """1 つの questions.csv を読む。問題行（行番号つき）と、seq の最大値（無ければ -1）を返す。
+
+    ファイル単位の不備（空・列不足・batch 列が残っている）は QuizDataError にする。
+    """
+    location = f"{batch}/{CSV_NAME}"
     try:
         source = csv_path.read_text(encoding="utf-8")
-    except OSError as error:
-        raise QuizDataError(
-            f"{csv_path} を読み取れませんでした。"
-            "batch,seq,text,answer,alt_answers の 5 列を持つ CSV を配置してください。"
-        ) from error
+    except (OSError, UnicodeError) as error:
+        raise QuizDataError(f"{location} を読み取れませんでした。") from error
 
     # 問題文に `,` が含まれるためクォートの解釈が要る。csv モジュールは
     # クォート内の改行も 1 フィールドとして読むので、行番号はレコード単位でズレない。
@@ -306,26 +334,26 @@ def load_questions(quiz_data_dir: Path | None = None) -> list[Question]:
     try:
         header = next(reader)
     except StopIteration:
-        raise QuizDataError("questions.csv が空です。") from None
+        raise QuizDataError(f"{location} が空です。") from None
 
     header_names = [name.strip() for name in header]
+    if "batch" in header_names:
+        # 旧形式のまま読むか読まないかを曖昧にしないため、黙って読まずにエラーにする
+        raise QuizDataError(
+            f"{location} に batch 列が残っています。"
+            "batch 列を削除してください（フォルダ名が batch になります）。"
+        )
     missing = [name for name in CSV_COLUMNS if name not in header_names]
     if missing:
         raise QuizDataError(
-            f"questions.csv のヘッダに {', '.join(missing)} がありません。"
+            f"{location} のヘッダに {', '.join(missing)} がありません。"
             f"期待する列: {', '.join(CSV_COLUMNS)}"
         )
 
     column_index = {name: header_names.index(name) for name in CSV_COLUMNS}
 
-    errors: list[str] = []
-    questions: list[Question] = []
-    seen_ids: dict[str, int] = {}
-
-    # ファイル名のゼロ埋め桁数はバッチ内の出力数で決まるため、行ごとの検証に入る前に
-    # 全行を読んでバッチごとの連番の最大値を集める。
     rows: list[tuple[int, dict[str, str]]] = []
-    max_seq: dict[str, int] = {}
+    max_seq = -1
 
     for index, cells in enumerate(reader):
         # 空行は読み飛ばす
@@ -346,31 +374,77 @@ def load_questions(quiz_data_dir: Path | None = None) -> list[Question]:
             seq = int(row["seq"])
         except ValueError:
             continue
-        if seq < 0:
-            continue
-        batch = row["batch"]
-        if seq > max_seq.get(batch, -1):
-            max_seq[batch] = seq
+        if seq > max_seq:
+            max_seq = seq
 
-    # 連番は 0 起点なので、出力数は最大値 + 1。
-    # CSV の行数を使わないのは、行を削っても実ファイル名の桁数は変わらないため。
-    widths = {batch: seq_width(largest + 1) for batch, largest in max_seq.items()}
+    return rows, max_seq
 
-    for line_number, row in rows:
-        result = _validate_row(row, line_number, directory, widths.get(row["batch"], 1))
-        errors.extend(result.messages)
-        if result.entry is None:
-            continue
 
-        duplicated_at = seen_ids.get(result.entry.id)
-        if duplicated_at is not None:
-            errors.append(
-                f"{line_number} 行目: {result.entry.id} が {duplicated_at} 行目と重複しています。"
+def load_questions(quiz_data_dir: Path | None = None) -> list[Question]:
+    """各バッチフォルダの questions.csv を読んで検証し、出題可能な問題一覧を返す。
+
+    batch には CSV が置かれたフォルダ名を使う。検証に失敗した場合は
+    QuizDataError を送出する。
+    """
+    directory = quiz_data_dir if quiz_data_dir is not None else QUIZ_DATA_DIR
+
+    if not directory.is_dir():
+        raise QuizDataError(
+            f"{directory} を読み取れませんでした。"
+            "バッチフォルダごとに questions.csv を配置してください。"
+        )
+
+    # 直下の CSV は旧構成。両方の置き方が混ざるとどちらが使われるか分かりにくいので、
+    # 読み飛ばさずエラーにする
+    if (directory / CSV_NAME).exists():
+        raise QuizDataError(
+            f"{directory / CSV_NAME} は読み込めません。"
+            "各バッチフォルダの questions.csv へ移してください"
+            "（batch 列を削除し、フォルダ名を batch にします）。"
+        )
+
+    folders = batch_folders(directory)
+    if not folders:
+        if _has_nested_csv(directory):
+            raise QuizDataError(
+                "バッチフォルダを直接置いてください"
+                "（1 つ上のフォルダごと圧縮・配置していませんか）。"
+                f"{CSV_NAME} は {directory} 直下のフォルダの中に必要です。"
             )
-            continue
+        raise QuizDataError(
+            f"{CSV_NAME} を持つバッチフォルダがありません。"
+            f"{directory}/<バッチ名>/{CSV_NAME} を配置してください。"
+        )
 
-        seen_ids[result.entry.id] = line_number
-        questions.append(result.entry)
+    errors: list[str] = []
+    questions: list[Question] = []
+    seen_ids: dict[str, int] = {}
+
+    for folder in folders:
+        batch = folder.name
+        rows, max_seq = _read_batch_rows(folder / CSV_NAME, batch)
+
+        # ファイル名のゼロ埋め桁数はバッチ内の出力数で決まる。連番は 0 起点なので
+        # 出力数は最大値 + 1。CSV の行数を使わないのは、行を削っても実ファイル名の
+        # 桁数は変わらないため。
+        width = seq_width(max_seq + 1) if max_seq >= 0 else 1
+
+        for line_number, row in rows:
+            result = _validate_row(row, batch, line_number, directory, width)
+            errors.extend(result.messages)
+            if result.entry is None:
+                continue
+
+            duplicated_at = seen_ids.get(result.entry.id)
+            if duplicated_at is not None:
+                errors.append(
+                    f"{batch}/{CSV_NAME} {line_number} 行目: "
+                    f"{result.entry.id} が {duplicated_at} 行目と重複しています。"
+                )
+                continue
+
+            seen_ids[result.entry.id] = line_number
+            questions.append(result.entry)
 
     if errors:
         joined = "\n  - ".join(errors)

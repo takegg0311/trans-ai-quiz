@@ -9,7 +9,7 @@ import tempfile
 import zipfile
 from pathlib import Path, PurePosixPath
 
-from ..quiz import Question, QuizDataError, load_questions
+from ..quiz import Question, QuizDataError, batch_folders, load_questions
 
 MAX_ZIP_BYTES = 24 * 1024 * 1024
 MAX_EXPANDED_BYTES = 192 * 1024 * 1024
@@ -56,15 +56,28 @@ def unpack(data: bytes, target: Path) -> list[Question]:
                         if remaining < 0:
                             raise QuizDataError("ZIP の展開サイズが不正です。")
                         output.write(chunk)
-            csv_path = target / "questions.csv"
-            if not csv_path.is_file():
-                raise QuizDataError("ZIP のルートに questions.csv が必要です。")
-            with csv_path.open(encoding="utf-8-sig", newline="") as source:
-                for index, row in enumerate(csv.DictReader(source)):
-                    if index >= MAX_QUESTIONS:
-                        raise QuizDataError("問題数は2000問以下にしてください。")
-                    if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", row.get("batch") or ""):
-                        raise QuizDataError("batch は英数字・ハイフン・アンダースコアで指定してください。")
+            if (target / "questions.csv").exists():
+                raise QuizDataError(
+                    "ZIP のルートに questions.csv は置けません。"
+                    "各バッチフォルダの中に questions.csv を置いてください。"
+                )
+            # 検査対象は load_questions() が読むのと同じフォルダ集合。
+            # `.` で始まるフォルダや 2 階層目以下は、ローカル版と同じく黙って飛ばす。
+            # 問題数は、巨大な CSV を音声まで含めて検証してしまわないよう、
+            # load_questions() の前に全 CSV の問題行の合計で数える。
+            count = 0
+            for folder in batch_folders(target):
+                if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", folder.name):
+                    raise QuizDataError("batch フォルダ名は英数字・ハイフン・アンダースコアで指定してください。")
+                with (folder / "questions.csv").open(encoding="utf-8-sig", newline="") as source:
+                    reader = csv.reader(source)
+                    next(reader, None)
+                    for cells in reader:
+                        if not any(cell.strip() for cell in cells):
+                            continue
+                        count += 1
+                        if count > MAX_QUESTIONS:
+                            raise QuizDataError("問題数は2000問以下にしてください。")
             return load_questions(target)
     except (zipfile.BadZipFile, csv.Error, UnicodeError, OSError, ValueError, RuntimeError) as error:
         raise QuizDataError("ZIP または CSV を読み込めません。") from error
